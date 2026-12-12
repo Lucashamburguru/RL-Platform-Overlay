@@ -57,14 +57,28 @@ Set `PacketSendRate` to a value greater than `0`, for example `30.0`.
   to the active window.
 - **Teammate boost HUD:** See teammate boost. You can change the display style,
   size, and position.
-- **Session tracker:** See your win and loss record, win rate, streak, and play
-  time.
+- **Session** tracks completed live matches since app launch. Filter by mode,
+  hover over the trend chart for match details, switch metrics, and expand
+  **Match log** to review individual results. Win and loss averages use the
+  local player's available stats. Unclassified results are excluded from win
+  rate. Early exits follow the session HUD rules and are marked in the log.
+  Results stay in memory and clear when the app closes.
+- **Session MMR** compares the first and latest successful readings for each
+  ranked playlist on the current account. Enable **Show Ranks & MMR** for
+  automatic refresh after matches or use **Refresh MMR**. Ratings may lag
+  behind results. Late baselines are labeled and reset on account or season
+  changes. The HUD settings remain under **Overlay > Session**.
 - **Second-monitor dashboard:** Use a larger display of lobby and session data
   on another monitor.
 - **Panel positions:** Move the panels to the positions you want. During a
   match, mouse clicks pass through the panels to the game.
 - **HUD profiles:** Save named appearance and position profiles under
   **Overlay → Lobby → HUD profiles**, or copy and import them to share a layout.
+- **Player notes:** Open **History**, expand a player, write a note and select
+  **Save note**. Search saved text or select **With notes**. Empty the editor
+  and select **Delete note** to remove a note. Notes follow the player's
+  account across name changes and stay in the local History database.
+  **Clear History** deletes all saved notes along with encounters.
 - **Familiar-player notices:** Enable brief match-start notices in History
   settings to see players you have met in completed matches.
 - **Match events:** The dashboard shows received goals, assists, saves and demos
@@ -73,11 +87,58 @@ Set `PacketSendRate` to a value greater than `0`, for example `30.0`.
 
 ### Replays
 
+- **Watch a replay** in **Replays > Replay Library**. In **Browse**, select a
+  match by date to see its scoreboard. Filter by match type or availability,
+  search for a player or date, and star matches to find them later. The library includes
+  [RLStats arena screenshots](assets/arenas/README.md) for offline use. Variants
+  without screenshots can use a preview of the same base arena.
+  Missing team totals are recovered from consistent goal logs. A question mark
+  means the score could not be verified. **Preview play** loads a local recording for scrubbing.
+  Use **Dashboard** to start playback with the dashboard enabled, or
+  select **Watch replay**. Download cloud-only matches first. To select a local
+  folder, open **Uploader**. The viewer reads local files without a Ballchasing
+  account or a running game.
+  Switch between **Top down** and **3D orbit**. Drag to rotate the 3D view,
+  adjust the zoom, scrub the timeline, or select a goal to see the previous
+  five seconds. Toggle the ball trail in either view. In 3D, turn on **Height
+  guides** to see where airborne objects are above the field.
+  Player cars use original team-colored models chosen from recorded body IDs.
+  The viewer uses the active team's preset when available and a generic sports
+  car for unknown bodies. Top down emphasizes heading, while 3D shows flips and rolls.
+  Dunk House and The Block use a schematic Hoops court with elevated rims
+  in the library preview and both playback views.
+  Select **Show on dashboard** to follow the recorded match clock, team score,
+  player stats and available boost readings as you play, pause or seek. If the
+  dashboard is off, the viewer opens a temporary window on the selected monitor.
+  Leave the viewer to return to live data or close the temporary window.
+  In Dropshot, expand **Damage** in the viewer for player and team values
+  at the playback time. **Preview play** shows **Final damage** for the last
+  recorded roster. The replay dashboard includes a Damage column. Team totals
+  require a recorded value for each listed player. Live dashboard damage
+  depends on an optional player field that the game may omit.
+  Replay playback does not write to live history or session totals.
+
+  Other arenas use the standard soccer field. Files over 16 MiB and recordings without
+  supported movement data cannot play.
+
+- **Download a batch** in **Replay Library**. Set a replay folder and API key
+  in **Uploader**, then select **Sync Cloud**. Switch to **Compact**. Check individual cloud matches
+  or use **Select missing** and **Download selected** for the current filter.
+  The library requests one copy per missing match. You can also paste several
+  Ballchasing replay links or IDs into **Uploader**, separated by commas or lines.
+  Files download one at a time. **Stop after current** keeps completed files.
+  **Retry remaining** retries failures and unfinished files after any cooldown.
+  The pending list lasts until you start another batch or exit the app.
 - **Ballchasing:** Upload, download, and organize replays through ballchasing.com.
   Automatic uploads check uncached files modified in the last 15 minutes at
   startup and after matches. Use bulk upload to send older replays.
+  Turning off auto-upload stops pending automatic uploads. Changing the API key,
+  visibility, or replay folder stops pending uploads in both modes. A request
+  already sent can still complete.
 - **Hoops replay repair:** Repair supported legacy Hoops replays. The app makes
-  a backup before it changes the replay.
+  a backup before it changes the replay. **Restore Backups** restores missing
+  files and replaces only matching repairs. If a replay has changed, the app
+  keeps both files. Move the changed replay aside to restore the backup.
 
 ### Gold Rush preset
 

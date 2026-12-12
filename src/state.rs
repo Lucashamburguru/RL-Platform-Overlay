@@ -109,6 +109,8 @@ pub struct Config {
     pub ballchasing_api_key: String,
     pub ballchasing_visibility: String,
     pub replays_folder: String,
+    pub compact_replay_library: bool,
+    pub replay_favorites: Vec<String>,
     #[serde(
         default,
         rename = "uploaded_replays",
@@ -196,6 +198,8 @@ impl Default for Config {
             ballchasing_enabled: false,
             ballchasing_api_key: "".to_string(),
             ballchasing_visibility: "public".to_string(),
+            compact_replay_library: false,
+            replay_favorites: Vec::new(),
             replays_folder: detect_replays_path().unwrap_or_default(),
             legacy_uploaded_replays: Vec::new(),
             auto_gg: false,
@@ -913,6 +917,7 @@ pub struct PlayerInfo {
     pub assists: u32,
     pub saves: u32,
     pub shots: u32,
+    pub dropshot_damage: Option<u32>,
     pub touches: u32,
     pub car_touches: u32,
     pub demos: u32,
@@ -1058,8 +1063,45 @@ impl LocalPlayerIdentity {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionRating {
+    pub start: i32,
+    pub latest: i32,
+    pub first_after: u32,
+    pub last_after: u32,
+    pub readings: u32,
+}
+
+impl LocalMmrState {
+    pub(crate) fn observe_ratings(&mut self, snapshot: &TrackerSnapshot, games: u32) {
+        if let Some(season) = snapshot.current_season {
+            if self
+                .rating_season
+                .is_some_and(|previous| previous != season)
+            {
+                self.session_ratings.clear();
+            }
+            self.rating_season = Some(season);
+        }
+        for (&id, p) in &snapshot.playlists {
+            let entry = self.session_ratings.entry(id).or_insert(SessionRating {
+                start: p.rating,
+                latest: p.rating,
+                first_after: games,
+                last_after: games,
+                readings: 0,
+            });
+            entry.latest = p.rating;
+            entry.last_after = games;
+            entry.readings = entry.readings.saturating_add(1);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LocalMmrState {
+    pub(crate) rating_season: Option<i32>,
+    pub(crate) session_ratings: std::collections::BTreeMap<i32, SessionRating>,
     pub current: Option<TrackerSnapshot>,
     pub previous: Option<TrackerSnapshot>,
     pub fetching: bool,
@@ -1133,6 +1175,9 @@ pub struct ReplaysState {
     pub upload_paused: AtomicBool,
     pub upload_stop_requested: AtomicBool,
     pub download_active: AtomicBool,
+    pub download_progress: ArcSwap<crate::replays::DownloadProgress>,
+    pub download_stop: AtomicBool,
+    pub download_requests: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
     pub metadata_cache: ArcSwap<crate::replay_metadata::ReplayMetadataSnapshot>,
     pub cloud_metadata_cache: ArcSwap<HashMap<String, crate::replay_metadata::ReplayMetadataEntry>>,
     pub merged_metadata_cache: ArcSwap<crate::replay_metadata::ReplayMetadataSnapshot>,
@@ -1455,6 +1500,9 @@ impl AppState {
                 upload_paused: AtomicBool::new(false),
                 upload_stop_requested: AtomicBool::new(false),
                 download_active: AtomicBool::new(false),
+                download_progress: ArcSwap::from_pointee(Default::default()),
+                download_stop: AtomicBool::new(false),
+                download_requests: Default::default(),
                 metadata_cache: ArcSwap::from_pointee(
                     crate::replay_metadata::ReplayMetadataSnapshot::default(),
                 ),

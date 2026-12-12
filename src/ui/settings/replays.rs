@@ -1,3 +1,7 @@
+#[path = "replay_arenas.rs"]
+mod arenas;
+#[path = "replay_browser.rs"]
+mod browser;
 use super::library_table::{self, Column, cell_text};
 use crate::state::{AppState, Config};
 use crate::ui::common::{StatusTone, helper_text, setting_row, settings_section, status_text};
@@ -394,26 +398,25 @@ pub(crate) fn render_replays_settings_tab(
 
             ui.add_space(8.0);
 
-            // Download Replay by ID
+            ui.label(
+                "Download replays by Ballchasing ID or link (one per line or comma-separated)",
+            );
             ui.horizontal(|ui| {
                 let download_id_id = ui.make_persistent_id("bc_download_id");
                 let mut download_id =
                     ui.data(|d| d.get_temp::<String>(download_id_id).unwrap_or_default());
 
-                ui.label(
-                    egui::RichText::new("Download by ID:")
-                        .color(egui::Color32::from_rgb(225, 227, 235)),
-                );
                 let response = ui.add_sized(
-                    [(ui.available_width() - 96.0).max(100.0), 22.0],
-                    egui::TextEdit::singleline(&mut download_id)
-                        .hint_text("Enter Ballchasing Replay ID..."),
+                    [(ui.available_width() - 104.0).max(100.0), 52.0],
+                    egui::TextEdit::multiline(&mut download_id)
+                        .desired_rows(2)
+                        .hint_text("Paste replay IDs or https://ballchasing.com/replay/..."),
                 );
                 if response.changed() {
                     ui.data_mut(|d| d.insert_temp(download_id_id, download_id.clone()));
                 }
 
-                let download_active = state.replays.download_active.load(Ordering::SeqCst);
+                let download_active = !downloads_available(state);
                 let api_key_empty = config_edit.ballchasing_api_key.trim().is_empty();
                 let path_invalid = path_valid != Some(true);
 
@@ -432,6 +435,7 @@ pub(crate) fn render_replays_settings_tab(
 
             ui.add_space(8.0);
 
+            render_download_progress(ui, state);
             render_upload_progress(ui, state);
 
             ui.separator();
@@ -464,11 +468,24 @@ pub(crate) fn render_replays_settings_tab(
     }
 
     if view == ReplaysView::Library {
-        ui.heading("Replay Library");
+        if super::replay_viewer::show(ui) {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.heading("Replay Library");
+            ui.add_space(12.);
+            *changed |= ui
+                .selectable_value(&mut config_edit.compact_replay_library, false, "Browse")
+                .changed();
+            *changed |= ui
+                .selectable_value(&mut config_edit.compact_replay_library, true, "Compact")
+                .on_hover_text("Sortable table and batch downloads")
+                .changed();
+        });
         if replay_path_valid {
             maybe_start_metadata_scan(state, &config_edit.replays_folder);
         }
-        render_replay_cache(ui, state, config_edit, replay_path_valid);
+        render_replay_cache(ui, state, config_edit, replay_path_valid, changed);
     }
 
     if view == ReplaysView::Tools {
@@ -586,11 +603,99 @@ fn maybe_start_metadata_scan(state: &Arc<AppState>, folder: &str) {
     }
 }
 
+// A library row can group several uploads of the same match.
+fn download_id(row: &ReplayCacheRow) -> Option<&str> {
+    if row.has_local {
+        return None;
+    }
+    row.cloud_ids.first().map(String::as_str)
+}
+
+fn downloads_available(state: &AppState) -> bool {
+    !state.replays.download_active.load(Ordering::SeqCst)
+        && !state
+            .replays
+            .download_progress
+            .load()
+            .retry_at
+            .is_some_and(|t| t > std::time::Instant::now())
+}
+
+fn render_download_progress(ui: &mut egui::Ui, state: &Arc<AppState>) {
+    let p = state.replays.download_progress.load();
+    let active = state.replays.download_active.load(Ordering::SeqCst);
+    if !active && p.message.is_empty() {
+        return;
+    }
+    let wait = p
+        .retry_at
+        .and_then(|at| at.checked_duration_since(std::time::Instant::now()));
+    if wait.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    ui.horizontal_wrapped(|ui| {
+        if p.total > 0 {
+            ui.strong(format!(
+                "{} / {}   {} saved   {} already local   {} failed",
+                p.completed(),
+                p.total,
+                p.saved,
+                p.skipped,
+                p.failed
+            ));
+        }
+        if active {
+            let stopping = state.replays.download_stop.load(Ordering::SeqCst);
+            if ui
+                .add_enabled(
+                    !stopping,
+                    egui::Button::new(if stopping {
+                        "Stopping..."
+                    } else {
+                        "Stop after current"
+                    }),
+                )
+                .clicked()
+            {
+                state.replays.download_stop.store(true, Ordering::SeqCst);
+            }
+        } else if !p.remaining.is_empty() {
+            let label = if let Some(delay) = wait {
+                format!("Retry in {}s", delay.as_secs() + 1)
+            } else {
+                format!("Retry remaining ({})", p.remaining.len())
+            };
+            if ui
+                .add_enabled(wait.is_none(), egui::Button::new(label))
+                .clicked()
+            {
+                crate::replays::start_download_replay_task(state.clone(), p.remaining.join("\n"));
+            }
+        }
+    });
+    if active && p.total > 0 {
+        ui.add(egui::ProgressBar::new(
+            p.completed() as f32 / p.total as f32,
+        ));
+    }
+    ui.add(egui::Label::new(&p.message).truncate())
+        .on_hover_text(&p.message);
+    if !p.last_error.is_empty() {
+        ui.add(
+            egui::Label::new(egui::RichText::new(&p.last_error).color(egui::Color32::LIGHT_RED))
+                .truncate(),
+        )
+        .on_hover_text(&p.last_error);
+    }
+}
+
 fn render_replay_cache(
     ui: &mut egui::Ui,
     state: &Arc<AppState>,
-    config: &Config,
+    config: &mut Config,
     path_valid: bool,
+    changed: &mut bool,
 ) {
     let uploaded = state.replays.uploaded_replays.load_full();
     let snapshot = crate::replay_metadata::merged_metadata_snapshot(state);
@@ -648,6 +753,9 @@ fn render_replay_cache(
         ui.add(egui::Label::new(helper_text(&*status)).truncate())
             .on_hover_text(&*status);
     }
+    if config.compact_replay_library {
+        render_download_progress(ui, state);
+    }
     let search_id = ui.make_persistent_id("replay_cache_search");
     let mut search = ui
         .data(|d| d.get_temp::<String>(search_id))
@@ -666,28 +774,45 @@ fn render_replay_cache(
     ui.data_mut(|d| d.insert_temp(search_id, search.clone()));
     let filter_id = ui.make_persistent_id("replay_source_filter");
     let mut filter = ui.data(|d| d.get_temp::<usize>(filter_id)).unwrap_or(0);
-    ui.horizontal(|ui| {
+    let options_id = ui.make_persistent_id("library_filters");
+    let mut options = ui
+        .data(|d| d.get_temp::<browser::Filters>(options_id))
+        .unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
         for (value, label) in [(0, "All"), (1, "Local"), (2, "Cloud")] {
             ui.selectable_value(&mut filter, value, label);
         }
+        options.draw(ui, &all_rows);
     });
-    ui.data_mut(|d| d.insert_temp(filter_id, filter));
+    ui.data_mut(|d| {
+        d.insert_temp(filter_id, filter);
+        d.insert_temp(options_id, options.clone());
+    });
     let query = search.trim().to_lowercase();
     let sort_id = ui.make_persistent_id("replay_sort");
     let mut sort = ui
         .data(|d| d.get_temp::<(usize, bool)>(sort_id))
         .unwrap_or((1, true));
+    if !config.compact_replay_library {
+        sort = (1, true);
+    }
+    let favorites = if options.favorites {
+        config.replay_favorites.as_slice()
+    } else {
+        &[]
+    };
     let indices = library_table::cached_order(
         ui,
         "replay_order",
         &all_rows,
-        (query.clone(), filter, sort),
+        (format!("{query:?}{options:?}{favorites:?}"), filter, sort),
         || {
             let mut indices: Vec<_> = all_rows
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| {
-                    (query.is_empty() || row_matches_query(r, &query))
+                    options.matches(r, favorites)
+                        && (query.is_empty() || row_matches_query(r, &query))
                         && match filter {
                             1 => r.has_local,
                             2 => !r.cloud_ids.is_empty(),
@@ -721,6 +846,23 @@ fn render_replay_cache(
         },
     );
     let rows: Vec<_> = indices.iter().map(|&index| &all_rows[index]).collect();
+    if !config.compact_replay_library {
+        if !rows.is_empty() {
+            browser::show(
+                ui,
+                state,
+                config,
+                changed,
+                &rows,
+                path_valid,
+                snapshot.folder == config.replays_folder,
+            );
+        }
+        render_download_progress(ui, state);
+        if !rows.is_empty() {
+            return;
+        }
+    }
     ui.weak(format!("{} shown · Click a row for details", rows.len()));
     if rows.is_empty() {
         ui.label(if all_rows.is_empty() {
@@ -767,9 +909,51 @@ fn render_replay_cache(
         numeric: false,
     });
     let keys: Vec<_> = rows.iter().map(|r| r.key.clone()).collect();
-    let download_enabled = !state.replays.download_active.load(Ordering::SeqCst)
-        && !config.ballchasing_api_key.trim().is_empty()
-        && path_valid;
+    let download_enabled =
+        downloads_available(state) && !config.ballchasing_api_key.trim().is_empty() && path_valid;
+    let selection_id = ui.make_persistent_id("replay_download_selection");
+    let mut selection = ui
+        .data(|d| d.get_temp::<std::collections::HashSet<String>>(selection_id))
+        .unwrap_or_default();
+    let eligible: Vec<_> = rows.iter().filter_map(|row| download_id(row)).collect();
+    if !selection.is_empty() {
+        let missing: std::collections::HashSet<_> =
+            all_rows.iter().filter_map(download_id).collect();
+        selection.retain(|id| missing.contains(id.as_str()));
+    }
+    if !eligible.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(format!("Select missing ({})", eligible.len()))
+                .clicked()
+            {
+                selection.extend(eligible.iter().map(|id| id.to_string()));
+            }
+            if ui.button("Clear selection").clicked() {
+                selection.clear();
+            }
+            let selected: Vec<_> = eligible
+                .iter()
+                .copied()
+                .filter(|id| selection.contains(*id))
+                .collect();
+            if ui
+                .add_enabled(
+                    download_enabled && !selected.is_empty(),
+                    egui::Button::new(format!("Download selected ({})", selected.len())),
+                )
+                .on_disabled_hover_text(
+                    "Select missing matches in this filter. Set an API key and folder in Uploader and wait for any cooldown.",
+                )
+                .clicked()
+            {
+                crate::replays::start_download_replay_task(state.clone(), selected.join("\n"));
+                for id in selected {
+                    selection.remove(id);
+                }
+            }
+        });
+    }
     library_table::show(
         ui,
         "replay_table",
@@ -780,10 +964,26 @@ fn render_replay_cache(
         |ui, index, column, expanded| {
             let row = rows[index];
             match columns[column].sort {
-                0 => cell_text(
-                    ui,
-                    format!("{} {}", if expanded { "▾" } else { "▸" }, row.primary),
-                ),
+                0 => {
+                    if let Some(id) = download_id(row) {
+                        let mut checked = selection.contains(id);
+                        if ui
+                            .checkbox(&mut checked, "")
+                            .on_hover_text("Select for download")
+                            .changed()
+                        {
+                            if checked {
+                                selection.insert(id.to_owned());
+                            } else {
+                                selection.remove(id);
+                            }
+                        }
+                    }
+                    cell_text(
+                        ui,
+                        format!("{} {}", if expanded { "▾" } else { "▸" }, row.primary),
+                    );
+                }
                 1 => cell_text(ui, &row.date),
                 2 => cell_text(ui, &row.map),
                 3 => cell_text(ui, &row.score),
@@ -800,33 +1000,62 @@ fn render_replay_cache(
         },
         |ui, index| {
             let row = rows[index];
+            if row.has_local
+                && ui
+                    .add_enabled(
+                        path_valid && snapshot.folder == config.replays_folder,
+                        egui::Button::new("Watch replay"),
+                    )
+                    .on_disabled_hover_text("Refresh your local replay folder first.")
+                    .clicked()
+            {
+                super::replay_viewer::open(
+                    ui.ctx(),
+                    &config.replays_folder,
+                    &row.filename,
+                    &row.primary,
+                    false,
+                );
+            }
             render_replay_details(ui, row);
-            ui.collapsing("Files & identifiers", |ui| {
-                for filename in &row.filenames {
-                    ui.label(filename);
-                }
-                ui.label(&row.key);
-                for id in &row.cloud_ids {
-                    ui.label(format!("Ballchasing: {id}"));
-                }
-                ui.collapsing("Source metadata", |ui| {
-                    ui.label(&row.hover);
-                });
-                if ui.button("Copy filenames").clicked() {
-                    ui.ctx().copy_text(row.filenames.join("\n"));
-                }
-            });
-            for cloud_id in &row.cloud_ids {
-                ui.horizontal_wrapped(|ui| {
+            render_files(ui, row, state, download_enabled);
+        },
+    );
+    ui.data_mut(|d| {
+        d.insert_temp(sort_id, sort);
+        d.insert_temp(selection_id, selection);
+    });
+}
+
+fn render_files(
+    ui: &mut egui::Ui,
+    row: &ReplayCacheRow,
+    state: &Arc<AppState>,
+    download_enabled: bool,
+) {
+    ui.collapsing("Files & identifiers", |ui| {
+        for filename in &row.filenames {
+            ui.label(filename);
+        }
+        ui.label(&row.key);
+        for id in &row.cloud_ids {
+            ui.label(format!("Ballchasing: {id}"));
+        }
+        ui.collapsing("Source metadata", |ui| {
+            ui.label(&row.hover);
+        });
+        if ui.button("Copy filenames").clicked() {
+            ui.ctx().copy_text(row.filenames.join("\n"));
+        }
+    });
+    for cloud_id in &row.cloud_ids {
+        ui.horizontal_wrapped(|ui| {
                     ui.hyperlink_to("Open on Ballchasing",format!("https://ballchasing.com/replay/{cloud_id}"));
                     if !row.has_local && ui.add_enabled(download_enabled,egui::Button::new("Download")).on_disabled_hover_text("Choose a valid replay folder and API key, and wait for any active download.").clicked() {
                         crate::replays::start_download_replay_task(state.clone(),cloud_id.clone());
                     }
                 });
-            }
-        },
-    );
-    ui.data_mut(|d| d.insert_temp(sort_id, sort));
+    }
 }
 
 fn replay_team_color(team: Option<i32>) -> egui::Color32 {
@@ -980,6 +1209,13 @@ fn render_replay_details(ui: &mut egui::Ui, row: &ReplayCacheRow) {
         ui.strong("Players");
         ui.label(entry.player_names.join(", "));
     }
+    render_goals(ui, row, entry);
+}
+fn render_goals(
+    ui: &mut egui::Ui,
+    row: &ReplayCacheRow,
+    entry: &crate::replay_metadata::ReplayMetadataEntry,
+) {
     if !entry.goals.is_empty() {
         ui.add_space(6.0);
         ui.collapsing(format!("Goals · {}", entry.goals.len()), |ui| {
@@ -1103,6 +1339,7 @@ struct ReplayCacheRow {
     date: String,
     date_key: Option<[u32; 6]>,
     map: String,
+    artwork: Option<usize>,
     score: String,
     score_value: Option<(i32, i32)>,
     players: String,
@@ -1165,11 +1402,17 @@ fn replay_cache_rows(
         for entry in &entries[1..] {
             fill_missing_metadata(&mut combined, entry);
         }
+        recover_score(&mut combined);
         let mut row = replay_cache_row(&combined.filename, Some(&combined));
         row.key = key;
-        row.has_local = entries
+        // The richest metadata may come from the cloud. Open only a local filename.
+        let local = entries
             .iter()
-            .any(|e| e.file_size > 0 || e.cloud_replay_id.is_empty());
+            .find(|e| e.file_size > 0 || e.cloud_replay_id.is_empty());
+        row.has_local = local.is_some();
+        if let Some(entry) = local {
+            row.filename = entry.filename.clone();
+        }
         row.filenames = entries.iter().map(|e| e.filename.clone()).collect();
         row.filenames.sort();
         row.filenames.dedup();
@@ -1270,6 +1513,7 @@ fn parsed_replay_date(value: &str) -> Option<chrono::NaiveDateTime> {
         return Some(date.with_timezone(&chrono::Local).naive_local());
     }
     for format in [
+        "%Y-%m-%d %H-%M-%S",
         "%Y-%m-%d:%H-%M-%S",
         "%Y-%m-%d:%H-%M",
         "%Y-%m-%d %H:%M:%S",
@@ -1310,22 +1554,6 @@ fn display_replay_date(value: &str) -> String {
         })
 }
 
-fn display_arena(value: &str) -> String {
-    match value {
-        "Stadium_P" => "DFH Stadium",
-        "EuroStadium_P" => "Mannfield",
-        "EuroStadium_Rainy_P" => "Mannfield (Stormy)",
-        "EuroStadium_Night_P" => "Mannfield (Night)",
-        "HoopsStadium_P" => "Dunk House",
-        "Underwater_P" => "AquaDome",
-        "TrainStation_P" => "Urban Central",
-        "Wasteland_P" => "Wasteland",
-        "UtopiaStadium_P" => "Utopia Coliseum",
-        _ => return display_or_dash(value),
-    }
-    .to_owned()
-}
-
 fn replay_cache_row(
     filename: &str,
     entry: Option<&crate::replay_metadata::ReplayMetadataEntry>,
@@ -1341,6 +1569,7 @@ fn replay_cache_row(
         Some(_) => "Cloud",
         None => "Upload record only",
     };
+    let (map, artwork) = arenas::info(entry.map_or("", |e| &e.map_name));
     let mut row=ReplayCacheRow {
         metadata:entry.cloned(),
         key:format!("file:{}",filename.to_ascii_lowercase()),
@@ -1349,7 +1578,7 @@ fn replay_cache_row(
         primary,
         date:entry.map(|e| display_replay_date(&e.date)).unwrap_or_else(|| "—".into()),
         date_key:entry.and_then(|e| replay_date_key(&e.date)),
-        map:entry.map(|e| display_arena(&e.map_name)).unwrap_or_else(|| "-".into()),
+        map,artwork,
         score:entry.map(score_label).unwrap_or_else(|| "-".into()),
         score_value:entry.and_then(|e| Some((e.team0_score?,e.team1_score?))),
         players:entry.map(players_label).unwrap_or_else(|| "-".into()),
@@ -1370,12 +1599,39 @@ fn display_or_dash(value: &str) -> String {
     }
 }
 
-fn score_label(entry: &crate::replay_metadata::ReplayMetadataEntry) -> String {
-    if let (Some(team0), Some(team1)) = (entry.team0_score, entry.team1_score) {
-        format!("{team0}-{team1}")
-    } else {
-        "-".to_string()
+// Shutouts may omit the zero-valued team property. Only infer from
+// attributed goals after merging sources, never from duration or points.
+fn recover_score(entry: &mut crate::replay_metadata::ReplayMetadataEntry) {
+    if entry.goals.is_empty() || (entry.team0_score.is_some() && entry.team1_score.is_some()) {
+        return;
     }
+    let mut totals = [0, 0];
+    for goal in &entry.goals {
+        match goal.team {
+            Some(0) => totals[0] += 1,
+            Some(1) => totals[1] += 1,
+            _ => return,
+        }
+    }
+    if entry.team0_score.is_some_and(|s| s != totals[0])
+        || entry.team1_score.is_some_and(|s| s != totals[1])
+    {
+        return;
+    }
+    entry.team0_score = Some(totals[0]);
+    entry.team1_score = Some(totals[1]);
+}
+
+fn score_parts(entry: Option<&crate::replay_metadata::ReplayMetadataEntry>) -> [String; 2] {
+    [
+        entry.and_then(|e| e.team0_score),
+        entry.and_then(|e| e.team1_score),
+    ]
+    .map(|v| v.map_or_else(|| "?".to_owned(), |n| n.to_string()))
+}
+
+fn score_label(entry: &crate::replay_metadata::ReplayMetadataEntry) -> String {
+    score_parts(Some(entry)).join("-")
 }
 
 fn players_label(entry: &crate::replay_metadata::ReplayMetadataEntry) -> String {
@@ -1497,7 +1753,7 @@ fn replay_row_search_text(row: &ReplayCacheRow) -> String {
         row.source_label,
     ]
     .join("\n")
-    .to_ascii_lowercase()
+    .to_lowercase()
 }
 
 fn shorten_text(text: &str, max_chars: usize) -> String {
@@ -1604,6 +1860,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.primary, "My saved title");
+        assert_eq!(row.filename, "local-name.replay");
         assert_eq!(row.source_label, "Local + Cloud");
         assert_eq!(row.cloud_ids, vec![remote2.to_string(), remote.to_string()]);
         assert!(row.filenames.contains(&"local-name.replay".to_string()));
@@ -1635,6 +1892,37 @@ mod tests {
     }
 
     #[test]
+    fn library_recovers_shutouts_but_keeps_uncertain_scores_partial() {
+        let mut entry = metadata_entry("hoops.replay", "Dunk House");
+        entry.team0_score = Some(4);
+        entry.team1_score = None;
+        entry.goals = vec![
+            crate::replay_metadata::ReplayGoalMetadata {
+                team: Some(0),
+                ..Default::default()
+            };
+            4
+        ];
+        let rows = replay_cache_rows(
+            &[],
+            &HashMap::from([(entry.filename.clone(), entry.clone())]),
+            "",
+        );
+        assert_eq!(rows[0].score_value, Some((4, 0)));
+        assert_eq!(rows[0].score, "4-0");
+        entry.team0_score = Some(5);
+        recover_score(&mut entry);
+        assert_eq!(score_label(&entry), "5-?");
+        entry.team0_score = None;
+        entry.goals[0].team = None;
+        recover_score(&mut entry);
+        assert_eq!(score_label(&entry), "?-?");
+        entry.goals[0].team = Some(1);
+        recover_score(&mut entry);
+        assert_eq!(score_label(&entry), "3-1");
+    }
+
+    #[test]
     fn replay_dates_validate_and_normalize_without_assuming_naive_timezone() {
         assert_eq!(
             display_replay_date("2026-07-12:03-42-37"),
@@ -1645,6 +1933,10 @@ mod tests {
             replay_date_key("2026-07-12T01:42:37Z")
         );
         assert!(replay_date_key("2026-02-30 12:00").is_none());
+        assert_eq!(
+            display_replay_date("2025-06-23 18-25-33"),
+            "2025-06-23 18:25"
+        );
         assert_eq!(display_replay_date("unknown"), "unknown");
     }
 
@@ -1662,11 +1954,26 @@ mod tests {
                 },
             );
             entry.game_replay_id = format!("{i:032x}");
+            entry.map_name = [
+                "HoopsStadium_P",
+                "Underwater_P",
+                "FF_Dusk_P",
+                "hoopsStreet_p",
+                "Park_P",
+                "EuroStadium_P",
+            ][i % 6]
+                .into();
+            entry.match_type = "Ranked Doubles".into();
+            entry.date = format!("2026-06-{:02}:20-{:02}", 14 - i / 8, 59 - i % 8 * 6);
+            entry.team0_score = Some((i % 5) as i32);
+            entry.duration_seconds = Some(330);
+
             if i == 0 {
                 entry.duration_seconds = Some(416);
                 entry.match_type = "Offline".into();
+                entry.overtime = Some(true);
                 entry.team0_score = Some(8);
-                entry.team1_score = Some(7);
+                entry.team1_score = None;
                 entry.players = vec![
                     crate::replay_metadata::ReplayPlayerMetadata {
                         name: "cyberPeng with a very long name 漢字".into(),
@@ -1702,6 +2009,17 @@ mod tests {
                     })
                     .collect();
             }
+            if i == 1 {
+                entry.team0_score = Some(4);
+                entry.team1_score = None;
+                entry.goals = vec![
+                    crate::replay_metadata::ReplayGoalMetadata {
+                        team: Some(0),
+                        ..Default::default()
+                    };
+                    4
+                ];
+            }
             if i % 3 == 0 {
                 entry.cloud_replay_id = format!("{i:08x}-1234-5678-abcd-123456789012");
             }
@@ -1724,9 +2042,26 @@ mod tests {
         };
         let mut changed = false;
         let mut confirm = None;
+        state
+            .game
+            .local_player_name
+            .store(Arc::new("cyberPeng with a very long name 漢字".into()));
         library_table::assert_page_layout("replays", |ui, expanded| {
             let view_id = ui.make_persistent_id("replays_view");
             ui.data_mut(|d| d.insert_temp(view_id, ReplaysView::Library));
+            if !expanded {
+                for arena in [
+                    "Dunk House",
+                    "AquaDome",
+                    "Estadio Vida",
+                    "The Block",
+                    "Beckwith Park",
+                    "Mannfield",
+                ] {
+                    browser::await_preview(ui.ctx(), arenas::info(arena).1.unwrap());
+                }
+            }
+            config.compact_replay_library = expanded;
             if expanded {
                 let id = ui.make_persistent_id("replay_table").with("selected");
                 ui.data_mut(|d| d.insert_temp(id, format!("game:{:032x}", 0)));

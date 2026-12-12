@@ -690,6 +690,7 @@ mod tests {
                     (SettingsTab::Setup, OverlaySubtab::Lobby),
                     (SettingsTab::Overlay, OverlaySubtab::Lobby),
                     (SettingsTab::Dashboard, OverlaySubtab::Lobby),
+                    (SettingsTab::Session, OverlaySubtab::Lobby),
                     (SettingsTab::Overlay, OverlaySubtab::Session),
                     (SettingsTab::Overlay, OverlaySubtab::Boost),
                     #[cfg(not(feature = "microsoft-store"))]
@@ -819,6 +820,7 @@ mod tests {
                 (SettingsTab::Overlay, OverlaySubtab::Lobby),
                 (SettingsTab::Overlay, OverlaySubtab::Session),
                 (SettingsTab::Dashboard, OverlaySubtab::Lobby),
+                (SettingsTab::Session, OverlaySubtab::Lobby),
                 (SettingsTab::Overlay, OverlaySubtab::Boost),
                 #[cfg(not(feature = "microsoft-store"))]
                 (SettingsTab::ItemSwapper, OverlaySubtab::Lobby),
@@ -924,6 +926,7 @@ pub(super) enum SettingsTab {
     Setup,
     Overlay,
     Dashboard,
+    Session,
     #[cfg(not(feature = "microsoft-store"))]
     ItemSwapper,
     Replays,
@@ -1421,12 +1424,14 @@ impl eframe::App for MainApp {
 
         self.render_confirm_modal(ctx);
 
-        if show_dashboard {
+        let replay_feed = super::settings::replay_viewer::dashboard_feed(ctx);
+        if show_dashboard || replay_feed.is_some() {
             render_dashboard_viewport(
                 ctx,
                 self.state.clone(),
                 config.clone(),
                 &mut self.dashboard_viewport_state,
+                replay_feed,
             );
         } else {
             self.dashboard_viewport_state = DashboardViewportState::default();
@@ -1677,6 +1682,7 @@ impl MainApp {
                         &mut self.confirm_modal,
                     ),
                 },
+                SettingsTab::Session => super::settings::session_insights::render(ui,&self.state),
                 SettingsTab::Dashboard => super::settings::render_dashboard_settings_tab(
                     ui,
                     ctx,
@@ -1930,7 +1936,7 @@ impl MainApp {
             }
             ConfirmAction::ClearHistory => {
                 ui.label("Are you sure you want to clear local player history?");
-                ui.label("This deletes the SQLite history database contents for stored matches and players.");
+                ui.label("This permanently deletes stored matches, player records, and all player notes from this device.");
             }
         }
     }

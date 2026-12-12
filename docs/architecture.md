@@ -49,6 +49,26 @@ anti-cheat policy.
 
 Most long-running I/O uses Tokio tasks. Global keyboard and controller listeners and the config writer use dedicated OS threads because their libraries or blocking behavior are better isolated there.
 
+## Replay downloads
+
+Single and batch downloads share a worker, a maintenance read lock and an
+in-memory request history. The worker spaces requests by at least 1.1 seconds,
+allows 200 per rolling hour and honors HTTP 429 cooldowns. The limits are
+conservative across [Ballchasing account tiers](https://ballchasing.com/doc/_api).
+A file request has a 180-second total timeout and a 60-second read timeout.
+The worker validates the replay, publishes it without overwriting a new file,
+and records the remote content hash for upload deduplication. A changed key
+or destination stops the batch. Retry state is local to the running app.
+
+## Local replay dashboard
+
+The viewer decodes replay data on its background thread. Each frame references
+an immutable scoreboard built from recorded team, player and boost updates.
+Unchanged frames share the same scoreboard. The root UI passes the latest frame
+at or before the playback time to the dashboard only while the viewer is visible
+and the user has selected **Show on dashboard**. This leaves the live dashboard
+snapshot, Stats API parser, account selection, session counters and history untouched.
+
 ## Live telemetry pipeline
 
 ### Stats API configuration
@@ -108,6 +128,15 @@ installations/replay folders require selection rather than choosing a newest fil
 - producing roster, score, mode, and result signatures used for deduplication and diagnostics.
 
 [`src/network.rs`](../src/network.rs) routes parsed events and publishes resulting state. [`src/session.rs`](../src/session.rs) owns session-oriented rules such as match start/reset, clock and score updates, mode records, streaks, early leaves, results, and replay exclusion.
+
+The Session page reads an in-memory match list shared across session snapshots.
+The network handler appends one anonymous result when the HUD match counter
+advances. Personal stats come from the matching retained roster only. The tab
+does not read SQLite or change history preferences. Local rank refreshes retain
+the first and latest ratings per playlist and season. After a result in a mode
+with a ranked playlist, the network handler schedules a refresh after 20 seconds
+through the existing account, rank setting, cooldown and single-flight checks.
+
 
 Completed matches can update SQLite history, trigger post-match automation, and schedule replay upload
 work. [`src/network/touch_tracking.rs`](../src/network/touch_tracking.rs) maintains touch debouncing,
@@ -193,6 +222,9 @@ On non-Windows systems, the launched primary viewport uses the platform's fullsc
   Imports validate size, schema version, finite scales and positions before
   application. An import adds a saved profile; applying it is a separate action.
 - `history.sqlite3` stores optional match/player encounter history and uses versioned migrations plus corruption recovery.
+  The History page alone loads player notes. The local SQLite table links each
+  note to a player row with cascading deletion. A background transaction checks
+  the account, row ID and prior text before applying an edit.
 - `replays.sqlite3` stores normalized replay upload membership, content hashes, remote IDs, file fingerprints, and timestamps. Automatic and bulk uploads share a content-keyed coordinator and publish a revisioned in-memory ledger snapshot for the UI.
 - [`src/replays/cloud_sync.rs`](../src/replays/cloud_sync.rs) owns Ballchasing replay-list synchronization, constrained pagination, cloud metadata parsing, and merged-cache publication.
 - [`src/replays/download.rs`](../src/replays/download.rs) owns replay downloads, including replay-ID normalization, strict payload validation, quarantine of invalid local copies, and atomic replacement.

@@ -1,0 +1,452 @@
+//! Project recorded 3D coordinates into a schematic arena.
+use super::{Controls, clip::Clip};
+use eframe::egui::{self, Color32 as Color, Painter, Pos2, Rect, Shape, Stroke, vec2};
+
+const BLUE: Color = Color::from_rgb(80, 181, 255);
+const ORANGE: Color = Color::from_rgb(255, 158, 68);
+const LINE: Color = Color::from_rgb(88, 134, 149);
+
+pub(super) fn paint(p: &Painter, rect: Rect, controls: &Controls, clip: &Clip) {
+    let mut bodies = clip.at(controls.time);
+    let orbit = controls.orbit;
+    let (s, c) = if orbit {
+        controls.yaw.sin_cos()
+    } else {
+        (0., 1.)
+    };
+    let (up, tilt) = if orbit {
+        controls.pitch.sin_cos()
+    } else {
+        (1., 0.)
+    };
+    let view = |[x, y, z]: [f32; 3]| {
+        let near = x * c + y * s;
+        let depth = near * tilt + z * up;
+        let perspective = if orbit {
+            19000. / (19000. - depth).max(5000.)
+        } else {
+            1.
+        };
+        (
+            vec2(y * c - x * s, near * up - z * tilt) * perspective,
+            depth,
+        )
+    };
+    let mut bounds = Rect::NOTHING;
+    let (width, length) = if clip.hoops {
+        (COURT_X, COURT_Y)
+    } else {
+        (4100., 5700.)
+    };
+    for x in [-width, width] {
+        for y in [-length, length] {
+            for z in [0., if orbit { 1200. } else { 0. }] {
+                bounds.extend_with(view([x, y, z]).0.to_pos2());
+            }
+        }
+    }
+    let scale = ((rect.width() - 24.) / bounds.width())
+        .min((rect.height() - 26.) / bounds.height())
+        .max(0.001)
+        * if orbit { controls.zoom } else { 1. };
+    let at = |v| rect.center() + (view(v).0 - bounds.center().to_vec2()) * scale;
+    p.rect_filled(rect, 8., Color::from_rgb(10, 19, 31));
+    let line = |a, b, color, width| {
+        p.line_segment([at(a), at(b)], Stroke::new(width, color));
+    };
+    if clip.hoops {
+        hoops_court(p, &at, orbit, scale);
+    } else {
+        soccer_field(p, &at);
+    }
+    bodies.sort_by(|a, b| view(a.position).1.total_cmp(&view(b.position).1));
+    for body in &bodies {
+        let [x, y, z] = body.position;
+        let ground = at([x, y, 0.]);
+        p.circle_filled(ground, 6., Color::from_black_alpha(100));
+        if orbit && controls.guides && z > 0. {
+            line(
+                [x, y, 0.],
+                body.position,
+                Color::from_white_alpha((z * 0.13).min(65.) as u8),
+                1.,
+            );
+        }
+    }
+    // End the trail at a respawn, a teleport or a gap in the recording.
+    let end = clip.frames.partition_point(|f| f.time <= controls.time);
+    for ball in bodies.iter().filter(|b| controls.trail && b.ball) {
+        let mut previous = ball.position;
+        let mut previous_time = controls.time;
+        for frame in clip.frames[..end].iter().rev().take(36) {
+            let age = controls.time - frame.time;
+            if age > 0.65 || previous_time - frame.time >= 0.25 {
+                break;
+            }
+            let Some(b) = frame.bodies.iter().find(|b| b.serial == ball.serial) else {
+                break;
+            };
+            if (0..3).any(|i| (b.position[i] - previous[i]).abs() > 900.) {
+                break;
+            }
+            line(
+                previous,
+                b.position,
+                Color::from_white_alpha((170. * (1. - age / 0.65)) as u8),
+                2.,
+            );
+            previous = b.position;
+            previous_time = frame.time;
+        }
+    }
+    let mut labels: Vec<Rect> = Vec::new();
+    for body in &bodies {
+        let pos = at(body.position);
+        if !rect.expand(10.).contains(pos) {
+            continue;
+        }
+        let r = (scale * 120.).clamp(5., 15.);
+        if body.ball {
+            p.circle_filled(pos, r + 4., Color::from_white_alpha(42));
+            p.circle(pos, r, Color::WHITE, Stroke::new(1.5, Color::BLACK));
+            p.circle_filled(pos + vec2(0.23, 0.24) * r, r * 0.4, Color::from_gray(144));
+            continue;
+        }
+        let color = match body.team {
+            Some(0) => BLUE,
+            Some(1) => ORANGE,
+            _ => Color::LIGHT_GRAY,
+        };
+        let car_size = (scale * 153.).clamp(5., 19.);
+        super::cars::paint(p, body, color, orbit, car_size / scale, |v| {
+            let (offset, depth) = view(v);
+            (
+                rect.center() + (offset - bounds.center().to_vec2()) * scale,
+                depth,
+            )
+        });
+        if controls.names && !body.name.is_empty() {
+            let text: String = body
+                .name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(18)
+                .collect();
+            let galley = p.layout_no_wrap(text, egui::FontId::proportional(11.), color);
+            let mut label = Rect::from_center_size(
+                pos - vec2(0., car_size * 1.75 + 10.),
+                galley.size() + vec2(8., 4.),
+            );
+            for _ in 0..4 {
+                if !labels.iter().any(|prior| prior.intersects(label)) {
+                    break;
+                }
+                label = label.translate(vec2(0., -label.height() - 1.));
+            }
+            if label.top() < rect.top() {
+                label = label.translate(vec2(0., pos.y + car_size * 1.75 + 4. - label.top()));
+            }
+            label = label.translate(vec2(
+                (rect.left() - label.left()).max(0.) - (label.right() - rect.right()).max(0.),
+                0.,
+            ));
+            labels.push(label);
+            p.rect_filled(label, 4., Color::from_black_alpha(195));
+            p.galley(label.min + vec2(4., 2.), galley, color);
+        }
+    }
+    if orbit {
+        p.text(
+            Pos2::new(rect.left() + 9., rect.top() + 7.),
+            egui::Align2::LEFT_TOP,
+            "Drag to orbit",
+            egui::FontId::proportional(11.),
+            Color::LIGHT_GRAY,
+        );
+    }
+}
+
+// Inspect the generated triangles. A nearly edge-on car face must never
+// generate a spike extending far beyond the vehicle's projected bounds.
+#[cfg(test)]
+pub(super) fn check_motion(clip: &Clip, times: impl Iterator<Item = f32>) {
+    let ctx = egui::Context::default();
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 440.));
+    let mut worst = 0.0_f32;
+    let mut bad = 0;
+    let mut checked = 0;
+    for time in times {
+        let controls = Controls {
+            time,
+            orbit: true,
+            names: false,
+            playing: false,
+            ..Default::default()
+        };
+        let output = crate::ui::review_renderer::run_ui(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                paint(&ui.painter_at(rect), rect, &controls, clip);
+            },
+        );
+        let shapes = output
+            .shapes
+            .iter()
+            .filter(|s| match &s.shape {
+                Shape::Path(path) => path.points.len() == 4,
+                Shape::Mesh(_) => true,
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        let mut spike = false;
+        for primitive in ctx.tessellate(shapes, 1.) {
+            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                for tri in mesh.indices.as_chunks::<3>().0 {
+                    let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[tri[i] as usize].pos);
+                    for edge in [a.distance(b), b.distance(c), c.distance(a)] {
+                        checked += 1;
+                        worst = worst.max(edge);
+                        spike |= !edge.is_finite() || edge > 80.;
+                    }
+                }
+            }
+        }
+        if spike {
+            bad += 1;
+        }
+    }
+    eprintln!("Car geometry: {checked} edges, longest {worst:.1} px, {bad} frames with spikes");
+    assert!(checked > 0);
+    assert_eq!(bad, 0);
+}
+
+#[test]
+fn viewer_rotating_cars_stay_within_marker_bounds() {
+    use super::clip::{Body, Sample};
+    let frames = (0..180)
+        .map(|i| {
+            let (s, c) = (i as f32 * std::f32::consts::TAU / 180.).sin_cos();
+            Sample {
+                board: Default::default(),
+                time: i as f32 / 30.,
+                bodies: vec![Body {
+                    style: super::cars::Style::from_id([23, 4284, 403, 22, 30, 24, 0][i % 7]),
+                    serial: 1,
+                    ball: false,
+                    position: [0., 0., 30.],
+                    forward: [c, s, 0.],
+                    up: [-s * s, c * s, c],
+                    name: Default::default(),
+                    team: Some(0),
+                }],
+            }
+        })
+        .collect();
+    let clip = Clip {
+        hoops: false,
+        frames,
+        goals: vec![],
+    };
+    check_motion(&clip, clip.frames.iter().map(|f| f.time));
+}
+
+fn soccer_field(p: &Painter, at: &impl Fn([f32; 3]) -> Pos2) {
+    let line = |a, b, color, width| {
+        p.line_segment([at(a), at(b)], Stroke::new(width, color));
+    };
+    for (side, color, fill) in [
+        (-1., BLUE, Color::from_rgb(18, 52, 73)),
+        (1., ORANGE, Color::from_rgb(53, 48, 49)),
+    ] {
+        let y = 5120. * side;
+        let half = [
+            [-4096., 0., 0.],
+            [-4096., y - 750. * side, 0.],
+            [-3346., y, 0.],
+            [3346., y, 0.],
+            [4096., y - 750. * side, 0.],
+            [4096., 0., 0.],
+        ];
+        p.add(Shape::convex_polygon(
+            half.map(at).to_vec(),
+            fill,
+            Stroke::new(1.5, color),
+        ));
+        for i in 1..5 {
+            let row = i as f32 * side * 960.;
+            line(
+                [-3850., row, 0.],
+                [3850., row, 0.],
+                Color::from_white_alpha(13),
+                1.,
+            );
+        }
+        for x in [-3000., -1500., 0., 1500., 3000.] {
+            line([x, 0., 0.], [x, y, 0.], Color::from_white_alpha(13), 1.);
+        }
+        let back = y + side * 480.;
+        line([-900., back, 640.], [900., back, 640.], color, 1.);
+        for x in [-900., 900.] {
+            line([x, back, 0.], [x, back, 640.], color, 1.);
+
+            line([x, y, 0.], [x, y, 640.], color, 2.);
+            line([x, y, 0.], [x, y + side * 480., 0.], color, 2.);
+            line([x, y, 640.], [x, y + side * 480., 640.], color, 1.);
+        }
+        line([-900., y, 640.], [900., y, 640.], color, 2.5);
+        line(
+            [-900., y + side * 480., 0.],
+            [900., y + side * 480., 0.],
+            color,
+            1.,
+        );
+        for x in [-1750., 1750.] {
+            line([x, y, 0.], [x, y - side * 1100., 0.], LINE, 1.);
+        }
+        line(
+            [-1750., y - side * 1100., 0.],
+            [1750., y - side * 1100., 0.],
+            LINE,
+            1.,
+        );
+    }
+    line([-4096., 0., 0.], [4096., 0., 0.], LINE, 1.5);
+    let ring = (0..48)
+        .map(|i| {
+            let (x, y) = (i as f32 * std::f32::consts::TAU / 48.).sin_cos();
+            at([x * 950., y * 950., 0.])
+        })
+        .collect();
+    p.add(Shape::closed_line(ring, Stroke::new(1.5, LINE)));
+}
+
+// World-space court and rim dimensions from https://wiki.rlbot.org/v5/botmaking/hoops/
+const COURT_X: f32 = 2966.67;
+const COURT_Y: f32 = 3581.;
+const RIM_Y: f32 = 2969.;
+const RIM_Z: f32 = 364.;
+const RADIUS: f32 = 655.;
+
+fn hoops_court(p: &Painter, at: &impl Fn([f32; 3]) -> Pos2, orbit: bool, scale: f32) {
+    let line = |a, b, color, width| {
+        p.line_segment([at(a), at(b)], Stroke::new(width, color));
+    };
+    let stripe = Color::from_rgb(191, 165, 135);
+    for (side, color, fill) in [
+        (-1., BLUE, Color::from_rgb(44, 49, 62)),
+        (1., ORANGE, Color::from_rgb(73, 49, 37)),
+    ] {
+        let y = side * COURT_Y;
+        let corner_x = 5782. - COURT_Y;
+        let corner_y = side * (5782. - COURT_X);
+        let half = [
+            [-COURT_X, 0., 0.],
+            [-COURT_X, corner_y, 0.],
+            [-corner_x, y, 0.],
+            [corner_x, y, 0.],
+            [COURT_X, corner_y, 0.],
+            [COURT_X, 0., 0.],
+        ];
+        p.add(Shape::convex_polygon(
+            half.map(at).to_vec(),
+            fill,
+            Stroke::new(1.5, color),
+        ));
+        for i in -9..=9 {
+            let x = i as f32 * 300.;
+            line(
+                [x, 0., 0.],
+                [x, side * COURT_Y.min(5782. - x.abs()), 0.],
+                Color::from_white_alpha(12),
+                1.,
+            );
+        }
+        let arc = |radius: f32, center: f32, z: f32| {
+            (0..=32)
+                .map(|i| {
+                    let (s, c) = (std::f32::consts::PI * i as f32 / 32.).sin_cos();
+                    [radius * c, side * (center - radius * s), z]
+                })
+                .collect::<Vec<_>>()
+        };
+        p.add(Shape::line(
+            arc(1820., RIM_Y, 0.).into_iter().map(at).collect(),
+            Stroke::new(1.3, stripe),
+        ));
+        for x in [-1820., 1820.] {
+            line([x, side * RIM_Y, 0.], [x, y, 0.], stripe, 1.3);
+        }
+        // The rim is a horizontal half-circle with straight rails back to the wall.
+        let mut rim = arc(RADIUS, RIM_Y, RIM_Z);
+        rim.insert(0, [RADIUS, y, RIM_Z]);
+        rim.push([-RADIUS, y, RIM_Z]);
+        let footprint: Vec<_> = rim.iter().map(|&[x, y, _]| at([x, y, 0.])).collect();
+
+        p.add(Shape::convex_polygon(
+            footprint,
+            color.gamma_multiply(0.24),
+            Stroke::NONE,
+        ));
+        if orbit {
+            let net = Color::from_white_alpha(98);
+            let mut weave = vec![rim[0]];
+            for i in 1..5 {
+                weave.push([RADIUS, y - side * (COURT_Y - RIM_Y) * i as f32 / 5., RIM_Z]);
+            }
+            weave.extend(rim[1..34].iter().step_by(2).copied());
+            for i in 1..=5 {
+                weave.push([
+                    -RADIUS,
+                    side * (RIM_Y + (COURT_Y - RIM_Y) * i as f32 / 5.),
+                    RIM_Z,
+                ]);
+            }
+            for pair in weave.windows(2) {
+                for (top, [x, end, _]) in [(pair[0], pair[1]), (pair[1], pair[0])] {
+                    line(
+                        top,
+                        [x * 0.84, side * RIM_Y + (end - side * RIM_Y) * 0.84, 30.],
+                        net,
+                        1.,
+                    );
+                }
+            }
+            // Backboard and shooter's square, drawn as separate segments to
+            // avoid miter spikes when the camera sees the board edge-on.
+            for (w, h, stroke) in [(880., 1120., 2.), (340., 765., 1.)] {
+                let board = [
+                    [-w, y, RIM_Z],
+                    [w, y, RIM_Z],
+                    [w, y, h],
+                    [-w, y, h],
+                    [-w, y, RIM_Z],
+                ];
+                for edge in board.windows(2) {
+                    line(edge[0], edge[1], color, stroke);
+                }
+            }
+        } else {
+            line([-880., y, 0.], [880., y, 0.], color, 3.);
+        }
+        let rim_points: Vec<_> = rim.into_iter().map(at).collect();
+        let width = (42. * scale).clamp(2., 5.);
+        p.add(Shape::line(
+            rim_points.clone(),
+            Stroke::new(width + 2., Color::from_black_alpha(165)),
+        ));
+        p.add(Shape::line(rim_points, Stroke::new(width, color)));
+    }
+    line([-COURT_X, 0., 0.], [COURT_X, 0., 0.], stripe, 1.4);
+    let center = (0..48)
+        .map(|i| {
+            let (s, c) = (std::f32::consts::TAU * i as f32 / 48.).sin_cos();
+            at([530. * s, 530. * c, 0.])
+        })
+        .collect();
+    p.add(Shape::closed_line(center, Stroke::new(1.3, stripe)));
+}

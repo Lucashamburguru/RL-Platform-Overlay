@@ -406,8 +406,33 @@ impl SessionModeRecord {
     }
 }
 
+/// Small, anonymous snapshots. Never retain player identities or opponent rosters in the session log.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PersonalStats {
+    pub score: u32,
+    pub goals: u32,
+    pub assists: u32,
+    pub saves: u32,
+    pub shots: u32,
+    pub touches: u32,
+    pub demos: u32,
+    pub damage: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SessionGame {
+    pub mode: SessionMode,
+    pub result: MatchResult,
+    pub goals_for: u32,
+    pub goals_against: u32,
+    pub overtime: bool,
+    pub early_leave: bool,
+    pub stats: Option<PersonalStats>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SessionState {
+    pub(crate) games: std::sync::Arc<Vec<SessionGame>>,
     pub wins: u32,
     pub losses: u32,
     pub matches_played: u32,

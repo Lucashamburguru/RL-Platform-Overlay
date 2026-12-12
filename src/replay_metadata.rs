@@ -38,6 +38,7 @@ pub struct ReplayMetadataEntry {
     pub cloud_replay_id: String,
     pub team0_score: Option<i32>,
     pub team1_score: Option<i32>,
+    pub overtime: Option<bool>,
     pub duration_seconds: Option<u32>,
     pub frame_count: Option<i32>,
     pub file_size: u64,
@@ -186,6 +187,7 @@ pub fn start_metadata_scan(state: Arc<AppState>, folder: String) {
                 }
                 next_folder
             };
+            state.request_ui_repaint();
             let Some(next_folder) = next_folder else {
                 break;
             };
@@ -265,6 +267,7 @@ pub(crate) fn fill_missing_metadata(
     }
     entry.team0_score = entry.team0_score.or(fallback.team0_score);
     entry.team1_score = entry.team1_score.or(fallback.team1_score);
+    entry.overtime = entry.overtime.or(fallback.overtime);
     entry.duration_seconds = entry.duration_seconds.or(fallback.duration_seconds);
 }
 
@@ -717,6 +720,8 @@ pub fn apply_properties(entry: &mut ReplayMetadataEntry, properties: &[(String, 
     entry.team1_score = int_property(properties, "Team1Score");
     entry.frame_count = int_property(properties, "ReplayLastFrame")
         .or_else(|| int_property(properties, "NumFrames"));
+    entry.overtime =
+        bool_property(properties, "bOverTime").or_else(|| bool_property(properties, "bOvertime"));
     entry.duration_seconds = replay_duration_seconds(entry.frame_count, record_fps);
 
     entry.display_name = ["ReplayName", "ReplayTitle", "Title", "Name"]

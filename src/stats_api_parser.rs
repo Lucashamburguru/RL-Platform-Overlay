@@ -550,6 +550,20 @@ fn parse_player_info(
         goals: number_field_u32(player_payload, &["Goals", "goals"]).unwrap_or(0),
         assists: number_field_u32(player_payload, &["Assists", "assists"]).unwrap_or(0),
         saves: number_field_u32(player_payload, &["Saves", "saves"]).unwrap_or(0),
+        // Optional extension. Only the Dropshot dashboard consumes these values.
+        dropshot_damage: number_field_u32(
+            player_payload,
+            &[
+                "MatchBreakoutDamage",
+                "BreakoutDamage",
+                "DropshotDamage",
+                "Damage",
+                "matchBreakoutDamage",
+                "breakoutDamage",
+                "dropshotDamage",
+                "damage",
+            ],
+        ),
         shots: number_field_u32(player_payload, &["Shots", "shots"]).unwrap_or(0),
         touches: number_field_u32(player_payload, &["Touches", "touches"]).unwrap_or(0),
         car_touches: number_field_u32(player_payload, &["CarTouches", "carTouches", "car_touches"])
@@ -790,6 +804,24 @@ mod tests {
         assert_eq!(event.winner_hint.as_deref(), Some("Blue"));
         assert_eq!(event.local_player_hint.as_ref().unwrap().name, "Me");
         assert_eq!(player_named(&event.players, "Me").boost, 82);
+    }
+
+    #[test]
+    fn dropshot_damage_distinguishes_zero_from_unknown() {
+        let identity = LocalPlayerIdentity::default();
+        let previous = PlayerMap::new();
+        let event = parse_stats_api_event(
+            &json!({"Event":"UpdateState","Data":{"Game":{"Arena":"ShatterShot_P"},"Players":[
+                {"Name":"A","TeamNum":0,"Damage":0},
+                {"Name":"B","TeamNum":1,"MatchBreakoutDamage":17},
+                {"Name":"C","TeamNum":1,"Damage":-1},
+                {"Name":"D","TeamNum":0,"Shots":8}
+            ]}}),
+            context(&identity, &previous),
+        );
+        for (name, value) in [("A", Some(0)), ("B", Some(17)), ("C", None), ("D", None)] {
+            assert_eq!(player_named(&event.players, name).dropshot_damage, value);
+        }
     }
 
     #[test]

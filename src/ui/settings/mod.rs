@@ -13,8 +13,10 @@ mod history;
 mod item_swapper;
 mod library_table;
 mod overlay;
+pub(super) mod replay_viewer;
 mod replays;
 mod session;
+pub(super) mod session_insights;
 mod setup;
 mod support;
 
@@ -55,6 +57,7 @@ pub(super) fn render_settings_tabs(
         ui.selectable_value(selected, SettingsTab::Setup, "Setup");
         ui.selectable_value(selected, SettingsTab::Overlay, "Overlay");
         ui.selectable_value(selected, SettingsTab::Dashboard, "Dashboard");
+        ui.selectable_value(selected, SettingsTab::Session, "Session");
         #[cfg(not(feature = "microsoft-store"))]
         ui.selectable_value(selected, SettingsTab::ItemSwapper, "Item Swapper");
         ui.selectable_value(selected, SettingsTab::Replays, "Replays");

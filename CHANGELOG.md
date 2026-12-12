@@ -6,6 +6,22 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+### Added
+
+- **Session** shows wins, losses, trends, and a match log since you started the app. Compare your average stats in wins and losses. Check the change in MMR for each ranked playlist.
+- **History** lets you save a private note for each player account. Search the notes or select **With notes**. The app stores notes on this device. **Clear History** deletes the notes.
+- **Replay Library** lets you search, filter, and mark favorite matches. Select a match to see the arena, score, and player stats.
+- **Replay viewer** plays local recordings in **Top down** and **3D orbit** views. You can move along the timeline or go to a goal. The viewer shows different car bodies and raised rims for Hoops.
+- **Dashboard** can show the recorded match during playback. Playback does not change your live history or session totals.
+- **Dropshot** shows player and team damage when the recording includes this data.
+- **Ballchasing** lets you download a group of missing replays. You can stop after the current file and retry the remaining files after a rate limit.
+
+### Fixed
+
+- The replay library uses the goal log to find missing scores when the data agrees.
+- The app stops pending automatic uploads when you turn off automatic uploads. A change to the API key, visibility, or replay folder stops all pending uploads.
+- **Restore Backups** keeps both files if a Hoops replay changed after the repair.
+
 ---
 
 ## [0.1.65] - 2026-11-07

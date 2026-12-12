@@ -477,6 +477,29 @@ pub fn start_restore_backups_task(state: Arc<AppState>) {
     });
 }
 
+/// Only replace the exact output our fixer would produce from this backup.
+fn restore_replay(path: &Path, backup: &[u8]) -> Result<(), String> {
+    let fixed = fix_single_replay(backup)?;
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing replay folder")?)
+        .map_err(|e| format!("Cannot stage replay: {e}"))?;
+    staged
+        .write_all(backup)
+        .and_then(|_| staged.as_file().sync_all())
+        .map_err(|e| format!("Cannot write staged replay: {e}"))?;
+
+    match fs::read(path) {
+        Ok(current) if current == backup => return Ok(()),
+        Ok(current) if fixed.as_ref().is_some_and(|(bytes, _)| *bytes == current) => {
+            staged.persist(path)
+        }
+        Ok(_) => return Err("Replay changed since repair. Move it aside before restoring.".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => staged.persist_noclobber(path),
+        Err(e) => return Err(format!("Cannot check existing replay: {e}")),
+    }
+    .map(|_| ())
+    .map_err(|e| format!("Cannot install restored replay: {e}"))
+}
+
 fn run_restore_backups(state: Arc<AppState>) {
     let folder_str = {
         let config = state.system.config.load();
@@ -529,17 +552,8 @@ fn run_restore_backups(state: Arc<AppState>) {
                         continue;
                     }
                 };
-                if let Err(error) = crate::replay_metadata::validate_replay_bytes_strict(&backup) {
-                    append_log(
-                        &state,
-                        format!("❌ Refused invalid backup {filename}: {error}"),
-                    );
-                    err_count += 1;
-                    continue;
-                }
-
-                if let Err(e) = fs::copy(&path, &original_path) {
-                    append_log(&state, format!("❌ Failed to restore {original_name}: {e}"));
+                if let Err(e) = restore_replay(&original_path, &backup) {
+                    append_log(&state, format!("Failed to restore {original_name}: {e}"));
                     err_count += 1;
                 } else {
                     restored_count += 1;
@@ -810,6 +824,29 @@ mod tests {
         let replay = build_replay(Some("Archetypes.Ball.Ball_BasketBall_Mutator"));
         let (fixed, _) = fix_single_replay(&replay).unwrap().unwrap();
         assert!(fix_single_replay(&fixed).unwrap().is_none());
+    }
+
+    #[test]
+    fn restore_preserves_conflicts_and_only_replaces_matching_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("match.replay");
+        let backup = build_replay(Some("Archetypes.Ball.Ball_BasketBall_Mutator"));
+        let (fixed, _) = fix_single_replay(&backup).unwrap().unwrap();
+        for other in [build_replay(None), b"new recording".to_vec()] {
+            fs::write(&path, &other).unwrap();
+            assert!(restore_replay(&path, &backup).is_err());
+            assert_eq!(fs::read(&path).unwrap(), other);
+        }
+        fs::write(&path, &fixed).unwrap();
+        assert!(restore_replay(&path, b"broken").is_err());
+        assert_eq!(fs::read(&path).unwrap(), fixed);
+        restore_replay(&path, &backup).unwrap();
+        restore_replay(&path, &backup).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), backup);
+        fs::remove_file(&path).unwrap();
+        restore_replay(&path, &backup).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), backup);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

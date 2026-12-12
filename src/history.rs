@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(thiserror::Error, Debug)]
 pub enum HistoryError {
+    #[error("The player or note changed. Reload history before editing again.")]
+    StaleNote,
     #[error("Database error: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("I/O error: {0}")]
@@ -22,6 +24,9 @@ pub enum HistoryError {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlayerHistorySummary {
     pub player_key: String,
+    // Populated only for the History page. Lobby snapshots never load notes.
+    pub(crate) history_id: i64,
+    pub(crate) note: String,
     pub name: String,
     pub platform: String,
     pub name_normalized: String,
@@ -48,6 +53,8 @@ fn player_history_summary_from_row(
     let platform: String = row.get(2)?;
     Ok(PlayerHistorySummary {
         player_key: row.get(0)?,
+        history_id: 0,
+        note: String::new(),
         name_normalized: name.to_ascii_lowercase(),
         platform_normalized: crate::stats_api_parser::format_platform(&platform)
             .to_ascii_lowercase(),
@@ -447,8 +454,11 @@ fn load_all_player_summaries_on_conn(
                 COALESCE(SUM(CASE WHEN mp.role = 'teammate' AND m.result = 'loss' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN mp.role = 'opponent' AND m.result = 'win' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN mp.role = 'opponent' AND m.result = 'loss' THEN 1 ELSE 0 END), 0),
-                p.last_seen_unix_ms
+                p.last_seen_unix_ms,
+                p.id,
+                COALESCE(n.note, '')
              FROM players p
+             LEFT JOIN player_notes n ON n.player_id = p.id
              JOIN match_players mp ON mp.player_id = p.id
                 AND mp.role IN ('teammate', 'opponent')
              LEFT JOIN matches m ON m.id = mp.match_id
@@ -456,7 +466,12 @@ fn load_all_player_summaries_on_conn(
              ORDER BY p.last_seen_unix_ms DESC, p.latest_name COLLATE NOCASE",
         )?;
 
-    let rows = stmt.query_map([], player_history_summary_from_row)?;
+    let rows = stmt.query_map([], |row| {
+        let mut summary = player_history_summary_from_row(row)?;
+        summary.history_id = row.get(10)?;
+        summary.note = row.get(11)?;
+        Ok(summary)
+    })?;
 
     let mut summaries = Vec::new();
     for row in rows {
@@ -499,6 +514,64 @@ fn load_totals_on_conn(conn: &Connection) -> Result<HistoryTotals, HistoryError>
         wins,
         losses,
     })
+}
+
+pub(crate) type NoteSave = Arc<std::sync::OnceLock<Result<u64, String>>>;
+
+fn save_note(
+    state: &AppState,
+    id: i64,
+    key: &str,
+    expected: &str,
+    text: &str,
+) -> Result<u64, HistoryError> {
+    with_connection_mut(state, |conn| {
+        let tx = conn.transaction()?;
+        // Require the same row as well as the account. A draft from before
+        // Clear History must not be attached to a newly encountered player.
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(n.note,'') FROM players p
+             LEFT JOIN player_notes n ON n.player_id=p.id
+             WHERE p.id=?1 AND p.player_key=?2",
+                params![id, key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some(expected) {
+            return Err(HistoryError::StaleNote);
+        }
+        if text.trim().is_empty() {
+            tx.execute("DELETE FROM player_notes WHERE player_id=?1", [id])?;
+        } else {
+            tx.execute(
+                "INSERT INTO player_notes(player_id,note) VALUES (?1,?2)
+                ON CONFLICT(player_id) DO UPDATE SET note=excluded.note",
+                params![id, text],
+            )?;
+        }
+        tx.commit()?;
+        Ok(state.history.revision.fetch_add(1, Ordering::SeqCst) + 1)
+    })
+}
+
+pub(crate) fn start_save_note(
+    state: &Arc<AppState>,
+    player: &PlayerHistorySummary,
+    text: String,
+) -> NoteSave {
+    let result = NoteSave::default();
+    let state = state.clone();
+    let id = player.history_id;
+    let key = player.player_key.clone();
+    let expected = player.note.clone();
+    let done = result.clone();
+    tokio::task::spawn_blocking(move || {
+        let saved = save_note(&state, id, &key, &expected, &text).map_err(|e| e.to_string());
+        let _ = done.set(saved);
+        state.request_ui_repaint();
+    });
+    result
 }
 
 pub fn clear_history(state: &AppState) -> Result<(), HistoryError> {
@@ -545,7 +618,7 @@ pub fn start_clear_history(state: Arc<AppState>) {
     tokio::task::spawn_blocking(move || {
         let result = match clear_history(&state) {
             Ok(()) => crate::state::MaintenanceStatus::Success(
-                "History cleared. New completed matches will still be recorded.".into(),
+                "History and notes cleared. New completed matches will still be recorded.".into(),
             ),
             Err(error) => crate::state::MaintenanceStatus::Failed(error.to_string()),
         };
@@ -740,6 +813,10 @@ fn init_schema(conn: &Connection) -> Result<(), HistoryError> {
             primary_id TEXT NOT NULL,
             first_seen_unix_ms INTEGER NOT NULL,
             last_seen_unix_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS player_notes (
+            player_id INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE,
+            note TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS matches (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1151,6 +1228,79 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn history_note_persists_by_account_and_clears_with_history() {
+        let state = AppState::new();
+        let mut session = SessionState::default();
+        session.active_match_id = "note-test".into();
+        session.local_team = Some(0);
+        session.active_mode = SessionMode::Twos;
+        session.last_result = MatchResult::Win;
+        let mut roster = [
+            player("Sam", "Steam|one|0", 0, false),
+            player("Sam", "Steam|two|0", 1, false),
+        ];
+        insert_completed_match(&state, &session, roster.iter()).unwrap();
+        let key = "steam:steam|one|0";
+        let find = || {
+            load_all_player_summaries(&state)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.player_key == key)
+                .unwrap()
+        };
+        let first = find();
+        let text = "Good passes!\nDon't forget the kickoff ⚽";
+        let save = start_save_note(&state, &first, text.to_owned());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while save.get().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(save.get().unwrap().is_ok());
+        assert!(
+            load_all_player_summaries(&state)
+                .unwrap()
+                .iter()
+                .any(|p| p.player_key != key && p.note.is_empty())
+        );
+        assert!(
+            load_summaries(&state, &[key.into()]).unwrap()[key]
+                .note
+                .is_empty()
+        );
+        state.history.conn.lock().unwrap().take();
+        roster[0].name = "New name".into();
+        session.active_match_id = "note-test-2".into();
+        insert_completed_match(&state, &session, roster.iter()).unwrap();
+        let renamed = find();
+        assert_eq!(renamed.note, text);
+        assert_eq!(renamed.name, "New name");
+        assert!(matches!(
+            save_note(&state, first.history_id, key, "", "stale"),
+            Err(HistoryError::StaleNote)
+        ));
+        save_note(&state, first.history_id, key, text, "updated").unwrap();
+        assert_eq!(find().note, "updated");
+        save_note(&state, first.history_id, key, "updated", "  ").unwrap();
+        assert!(find().note.is_empty());
+        save_note(&state, first.history_id, key, "", "another note").unwrap();
+        clear_history(&state).unwrap();
+        let count: i64 = with_connection(&state, |conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM player_notes", [], |r| r.get(0))?)
+        })
+        .unwrap();
+        assert_eq!(count, 0);
+        insert_completed_match(&state, &session, roster.iter()).unwrap();
+        assert!(matches!(
+            save_note(&state, first.history_id, key, "", "stale"),
+            Err(HistoryError::StaleNote)
+        ));
+        assert!(find().note.is_empty());
     }
 
     #[test]

@@ -48,6 +48,7 @@ fn handle_match_reset(state: &Arc<AppState>, early_leave: bool) {
         session.record_early_leave();
     }
     if session.matches_played > matches_before {
+        capture_session_game(state, &mut session, true);
         update_result_diagnostics(state, &session, "early_leave");
         crate::history::record_completed_match(state, &session);
     }
@@ -143,6 +144,7 @@ fn handle_owned_event(state: &Arc<AppState>, json: Value) {
             let matches_before = session.matches_played;
             session.handle_match_ended(&parsed_event.data, local_team_hint);
             if session.matches_played > matches_before {
+                capture_session_game(state, &mut session, false);
                 update_result_diagnostics(state, &session, "match_ended");
                 crate::history::record_completed_match(state, &session);
             }
@@ -496,6 +498,7 @@ fn update_session_from_event(
             .is_watching_replay
             .store(session.is_watching_replay, Ordering::SeqCst);
         if session.matches_played > matches_before {
+            capture_session_game(state, &mut session, false);
             update_result_diagnostics(state, &session, "update_state");
             crate::history::record_completed_match(state, &session);
         } else if parsed_event.has_winner
@@ -606,6 +609,89 @@ fn update_match_guid_diagnostics(state: &AppState, match_guid: &str) {
     update_diagnostics(state, |d| {
         d.last_match_guid = match_guid.to_string();
     });
+}
+
+// Called only on the same result transitions that advance the HUD. A
+// MatchEnded packet can arrive before or after a winning UpdateState.
+fn capture_session_game(
+    state: &Arc<AppState>,
+    session: &mut crate::session::SessionState,
+    early_leave: bool,
+) {
+    use crate::session::{PersonalStats, SessionGame};
+    let roster = state.game.match_roster.load();
+    let identity = state.game.local_player_identity.load_full();
+    let mode = session.active_mode;
+    let mut local = roster.values().filter(|p| {
+        p.is_local
+            && !p.is_bot
+            && Some(p.team) == session.local_team
+            && (!identity.is_known()
+                || (p.primary_id.eq_ignore_ascii_case(&identity.primary_id)
+                    && p.platform.eq_ignore_ascii_case(&identity.platform)))
+    });
+    let stats = local
+        .next()
+        .filter(|_| {
+            local.next().is_none()
+                && !session.active_match_id.is_empty()
+                && state.game.match_roster_guid.load().as_str() == session.active_match_id
+        })
+        .map(|p| PersonalStats {
+            score: p.score,
+            goals: p.goals,
+            assists: p.assists,
+            saves: p.saves,
+            shots: p.shots,
+            touches: p.touches,
+            demos: p.demos,
+            damage: match mode {
+                SessionMode::Dropshot | SessionMode::OtherPlaylist(37) => p.dropshot_damage,
+                _ => None,
+            },
+        });
+    let (goals_for, goals_against) = if session.local_team == Some(1) {
+        (session.orange_score, session.blue_score)
+    } else {
+        (session.blue_score, session.orange_score)
+    };
+    Arc::make_mut(&mut session.games).push(SessionGame {
+        mode,
+        result: session.last_result,
+        goals_for,
+        goals_against,
+        overtime: session.overtime,
+        early_leave,
+        stats,
+    });
+    // Give the rank provider time to publish the result. Reuse the existing
+    // opt-in, single-flight and cooldown checks, including after account changes.
+    if mode.ranked_playlist_id().is_some()
+        && identity.is_known()
+        && state.system.config.load().show_lobby_ranks
+        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+        let weak = Arc::downgrade(state);
+        let count = session.matches_played;
+        runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            if let Some(state) = weak.upgrade()
+                && state.game.session.load().matches_played == count
+                && state
+                    .game
+                    .local_player_identity
+                    .load()
+                    .same_account(&identity)
+                && !state.flags.is_watching_replay.load(Ordering::SeqCst)
+                && !state.mmr.local_mmr.load().fetching
+                && crate::stats_api::now_ms()
+                    .saturating_sub(state.mmr.local_mmr.load().last_updated_unix_ms)
+                    >= 15_000
+            {
+                crate::mmr::start_local_mmr_refresh(state);
+            }
+        });
+    }
 }
 
 fn update_result_diagnostics(

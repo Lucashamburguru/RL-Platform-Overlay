@@ -9,7 +9,7 @@ mod cloud_sync;
 mod download;
 
 pub use cloud_sync::{maybe_start_initial_replay_cache_sync, start_sync_replays_task};
-pub use download::{format_uuid_with_dashes, start_download_replay_task};
+pub use download::{DownloadProgress, format_uuid_with_dashes, start_download_replay_task};
 
 const BULK_UPLOAD_DELAY_SECS: u64 = 30;
 const AUTO_UPLOAD_MAX_AGE: Duration = Duration::from_secs(15 * 60);
@@ -144,14 +144,17 @@ async fn run_replay_upload(state: Arc<AppState>, startup_scan: bool) -> Result<(
             }
         };
 
+    let policy = UploadPolicy {
+        config: &config,
+        mode: UploadMode::Automatic,
+    };
     if startup_scan {
         // Startup mode: only upload files that were modified in the last 15 minutes and are not in cache.
         // We do NOT assume older files are on ballchasing, allowing the user to upload or sync them later.
         let now = std::time::SystemTime::now();
-        let api_key = config.ballchasing_api_key.trim().to_string();
-        let visibility = config.ballchasing_visibility.clone();
-        if config.ballchasing_enabled && !api_key.is_empty() {
+        if config.ballchasing_enabled && !config.ballchasing_api_key.trim().is_empty() {
             for replay in found_files {
+                policy.check(&state)?;
                 if replay_is_known_unchanged(&state, &replay).await {
                     continue;
                 }
@@ -171,11 +174,10 @@ async fn run_replay_upload(state: Arc<AppState>, startup_scan: bool) -> Result<(
                     let Ok(file_bytes) = tokio::fs::read(&replay.path).await else {
                         continue;
                     };
-                    match upload_file_to_ballchasing(
+                    match upload_file_to(
                         &state,
-                        &state.system.ballchasing_client,
-                        &api_key,
-                        &visibility,
+                        policy,
+                        UPLOAD_ENDPOINT,
                         &replay.filename,
                         file_bytes,
                         replay_file_details(&replay.path)
@@ -207,14 +209,13 @@ async fn run_replay_upload(state: Arc<AppState>, startup_scan: bool) -> Result<(
         return Ok(());
     }
 
-    let api_key = config.ballchasing_api_key.trim().to_string();
-    if api_key.is_empty() {
+    if config.ballchasing_api_key.trim().is_empty() {
         set_status(&state, "Error: API key is empty");
         return Ok(());
     }
 
-    let visibility = config.ballchasing_visibility.clone();
     for replay in found_files {
+        policy.check(&state)?;
         if replay_is_known_unchanged(&state, &replay).await {
             continue;
         }
@@ -242,11 +243,10 @@ async fn run_replay_upload(state: Arc<AppState>, startup_scan: bool) -> Result<(
             continue;
         };
 
-        match upload_file_to_ballchasing(
+        match upload_file_to(
             &state,
-            &state.system.ballchasing_client,
-            &api_key,
-            &visibility,
+            policy,
+            UPLOAD_ENDPOINT,
             &replay.filename,
             file_bytes,
             replay_file_details(&replay.path)
@@ -340,36 +340,44 @@ async fn pending_replay_files(
     Ok(pending)
 }
 
-/// Uploads a single file to ballchasing.com using multipart/form-data.
-async fn upload_file_to_ballchasing(
-    state: &Arc<AppState>,
-    client: &wreq::Client,
-    api_key: &str,
-    visibility: &str,
-    filename: &str,
-    file_bytes: Vec<u8>,
-    modified_unix_ms: Option<i64>,
-) -> Result<UploadStatus, String> {
-    upload_file_to(
-        state,
-        client,
-        (api_key, visibility, "https://ballchasing.com/api/v2/upload"),
-        filename,
-        file_bytes,
-        modified_unix_ms,
-    )
-    .await
+const UPLOAD_ENDPOINT: &str = "https://ballchasing.com/api/v2/upload";
+const SETTINGS_CHANGED: &str = "Upload stopped because replay settings changed.";
+
+#[derive(Clone, Copy)]
+enum UploadMode {
+    Automatic,
+    Bulk,
+}
+
+#[derive(Clone, Copy)]
+struct UploadPolicy<'a> {
+    config: &'a crate::state::Config,
+    mode: UploadMode,
+}
+
+impl UploadPolicy<'_> {
+    fn check(&self, state: &AppState) -> Result<(), String> {
+        let current = state.system.config.load();
+        if (matches!(self.mode, UploadMode::Automatic) && !current.ballchasing_enabled)
+            || current.ballchasing_api_key.trim().is_empty()
+            || current.ballchasing_api_key.trim() != self.config.ballchasing_api_key.trim()
+            || current.ballchasing_visibility != self.config.ballchasing_visibility
+            || current.replays_folder.trim() != self.config.replays_folder.trim()
+        {
+            return Err(SETTINGS_CHANGED.into());
+        }
+        Ok(())
+    }
 }
 
 async fn upload_file_to(
     state: &Arc<AppState>,
-    client: &wreq::Client,
-    target: (&str, &str, &str),
+    policy: UploadPolicy<'_>,
+    endpoint: &str,
     filename: &str,
     file_bytes: Vec<u8>,
     modified_unix_ms: Option<i64>,
 ) -> Result<UploadStatus, String> {
-    let (api_key, visibility, endpoint) = target;
     crate::replay_metadata::validate_replay_bytes_strict(&file_bytes)
         .map_err(|error| format!("Replay failed validation and was not uploaded: {error}"))?;
 
@@ -401,6 +409,12 @@ async fn upload_file_to(
     }
 
     let form = wreq::multipart::Form::new().part("file", part);
+    // Stability checks and the content claim can both wait. Never send a
+    // queued file under stale settings or silently switch it to another account.
+    policy.check(state)?;
+    let client = &state.system.ballchasing_client;
+    let api_key = policy.config.ballchasing_api_key.trim();
+    let visibility = &policy.config.ballchasing_visibility;
     let url = format!("{endpoint}?visibility={visibility}");
 
     let response_result = client
@@ -535,15 +549,16 @@ async fn run_bulk_upload(state: Arc<AppState>) -> Result<(), String> {
         return Ok(());
     }
 
-    let api_key = config.ballchasing_api_key.trim().to_string();
-    if api_key.is_empty() {
+    if config.ballchasing_api_key.trim().is_empty() {
         set_status(&state, "Error: API key is empty");
         finish_bulk_upload(&state, "API key is empty");
         return Ok(());
     }
 
-    let visibility = config.ballchasing_visibility.clone();
-    drop(config);
+    let policy = UploadPolicy {
+        config: &config,
+        mode: UploadMode::Bulk,
+    };
 
     let Ok(to_upload) = pending_replay_files(&state, &replays_dir).await else {
         set_status(&state, "Error: Could not read directory");
@@ -594,17 +609,13 @@ async fn run_bulk_upload(state: Arc<AppState>) -> Result<(), String> {
             break;
         }
 
-        // Double check configuration key is not cleared mid-run
-        let current_config = state.system.config.load();
-        if current_config.ballchasing_api_key.trim().is_empty() {
-            set_status(&state, "Bulk upload stopped: API key cleared");
-            push_upload_event(&state, "Stopped: API key cleared".to_string());
-            aborted_reason = Some("API key cleared".to_string());
+        if let Err(reason) = policy.check(&state) {
+            aborted_reason = Some(reason);
             break;
         }
 
         if let BulkReplayOutcome::Stop(reason) =
-            upload_bulk_replay(&state, replay, &api_key, &visibility, index, total).await
+            upload_bulk_replay(&state, replay, policy, index, total).await
         {
             aborted_reason = Some(reason);
             break;
@@ -673,8 +684,7 @@ async fn run_bulk_upload(state: Arc<AppState>) -> Result<(), String> {
 async fn upload_bulk_replay(
     state: &Arc<AppState>,
     replay: ReplayFile,
-    api_key: &str,
-    visibility: &str,
+    policy: UploadPolicy<'_>,
     index: usize,
     total: usize,
 ) -> BulkReplayOutcome {
@@ -731,11 +741,10 @@ async fn upload_bulk_replay(
         return BulkReplayOutcome::Continue;
     };
 
-    match upload_file_to_ballchasing(
+    match upload_file_to(
         state,
-        &state.system.ballchasing_client,
-        api_key,
-        visibility,
+        policy,
+        UPLOAD_ENDPOINT,
         &replay.filename,
         file_bytes,
         replay_file_details(&replay.path)
@@ -747,6 +756,7 @@ async fn upload_bulk_replay(
         Ok(status_code) => {
             handle_bulk_upload_status(state, &replay.filename, status_code, index, total)
         }
+        Err(error) if policy.check(state).is_err() => BulkReplayOutcome::Stop(error),
         Err(error) => {
             set_status(
                 state,
@@ -957,16 +967,8 @@ fn record_verified_upload(
     file_size: u64,
     modified_unix_ms: Option<i64>,
 ) -> Result<(), String> {
-    let mut guard = state
-        .replays
-        .ledger_conn
-        .lock()
-        .map_err(|error| format!("Replay upload ledger lock failed: {error}"))?;
-    let conn = guard
-        .as_mut()
-        .ok_or_else(|| "Replay upload ledger is unavailable".to_string())?;
-    crate::replay_ledger::record_uploaded(
-        conn,
+    record_verified_replay(
+        state,
         crate::replay_ledger::UploadedReplay {
             filename,
             content_hash: Some(content_hash),
@@ -976,7 +978,22 @@ fn record_verified_upload(
             status: "uploaded",
         },
     )
-    .map_err(|error| format!("Could not update replay upload ledger: {error}"))?;
+}
+
+fn record_verified_replay(
+    state: &AppState,
+    replay: crate::replay_ledger::UploadedReplay<'_>,
+) -> Result<(), String> {
+    let mut guard = state
+        .replays
+        .ledger_conn
+        .lock()
+        .map_err(|error| format!("Replay upload ledger lock failed: {error}"))?;
+    let conn = guard
+        .as_mut()
+        .ok_or_else(|| "Replay upload ledger is unavailable".to_string())?;
+    crate::replay_ledger::record_uploaded(conn, replay)
+        .map_err(|error| format!("Could not update replay upload ledger: {error}"))?;
     refresh_upload_ledger_snapshot(state, conn);
     Ok(())
 }
@@ -1097,6 +1114,58 @@ fn valid_replay_bytes() -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn configure_uploads(state: &AppState) {
+        state.update_config(|config| {
+            config.ballchasing_enabled = true;
+            config.ballchasing_api_key = "test".into();
+            config.ballchasing_visibility = "private".into();
+        });
+    }
+
+    #[tokio::test]
+    async fn queued_upload_rechecks_settings_after_content_wait() {
+        let state = AppState::new();
+        configure_uploads(&state);
+        let original = state.system.config.load_full();
+        let policy = UploadPolicy {
+            config: &original,
+            mode: UploadMode::Automatic,
+        };
+        let bytes = valid_replay_bytes();
+        let lock = content_lock(&state, &format!("{:x}", Sha256::digest(&bytes)));
+        let owner = lock.lock().await;
+        let pending = upload_file_to(
+            &state,
+            policy,
+            "invalid-endpoint",
+            "queued.replay",
+            bytes,
+            None,
+        );
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        state.update_config(|c| c.ballchasing_enabled = false);
+        drop(owner);
+        assert_eq!(pending.await.unwrap_err(), SETTINGS_CHANGED);
+        let bulk = UploadPolicy {
+            mode: UploadMode::Bulk,
+            ..policy
+        };
+        assert!(bulk.check(&state).is_ok());
+        for edit in [
+            (|c: &mut crate::state::Config| c.ballchasing_api_key.clear())
+                as fn(&mut crate::state::Config),
+            |c| c.ballchasing_api_key = "other".into(),
+            |c| c.ballchasing_visibility = "public".into(),
+            |c| c.replays_folder = "another-folder".into(),
+        ] {
+            state.replace_config((*original).clone());
+            state.update_config(edit);
+            assert!(policy.check(&state).is_err());
+            assert!(bulk.check(&state).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn automatic_upload_skips_backlog_without_hiding_it_from_bulk_upload() {
         let root = tempfile::tempdir().unwrap();
@@ -1136,11 +1205,13 @@ mod tests {
         let waiting_state = state.clone();
         let waiting_bytes = bytes.clone();
         let mut waiter = tokio::spawn(async move {
-            upload_file_to_ballchasing(
+            upload_file_to(
                 &waiting_state,
-                &wreq::Client::new(),
-                "unused",
-                "private",
+                UploadPolicy {
+                    config: &waiting_state.system.config.load(),
+                    mode: UploadMode::Bulk,
+                },
+                UPLOAD_ENDPOINT,
                 "copy.replay",
                 waiting_bytes,
                 Some(2),
@@ -1249,13 +1320,17 @@ mod tests {
             }
         });
         let state = AppState::new();
+        configure_uploads(&state);
         let first_state = state.clone();
         let first_endpoint = endpoint.clone();
         let first = tokio::spawn(async move {
             upload_file_to(
                 &first_state,
-                &first_state.system.ballchasing_client,
-                ("test", "private", &first_endpoint),
+                UploadPolicy {
+                    config: &first_state.system.config.load(),
+                    mode: UploadMode::Bulk,
+                },
+                &first_endpoint,
                 "one.replay",
                 valid_replay_bytes(),
                 Some(1),
@@ -1270,8 +1345,11 @@ mod tests {
         let mut second = tokio::spawn(async move {
             upload_file_to(
                 &second_state,
-                &second_state.system.ballchasing_client,
-                ("test", "private", &endpoint),
+                UploadPolicy {
+                    config: &second_state.system.config.load(),
+                    mode: UploadMode::Bulk,
+                },
+                &endpoint,
                 "two.replay",
                 valid_replay_bytes(),
                 Some(1),
@@ -1403,12 +1481,13 @@ mod tests {
     #[tokio::test]
     async fn upload_rejects_invalid_replay_before_network_request() {
         let state = AppState::new();
-        let client = wreq::Client::new();
-        let error = upload_file_to_ballchasing(
+        let error = upload_file_to(
             &state,
-            &client,
-            "unused-key",
-            "private",
+            UploadPolicy {
+                config: &state.system.config.load(),
+                mode: UploadMode::Bulk,
+            },
+            UPLOAD_ENDPOINT,
             "invalid.replay",
             b"not a replay".to_vec(),
             None,
@@ -1433,11 +1512,13 @@ mod tests {
         )
         .unwrap();
 
-        let status = upload_file_to_ballchasing(
+        let status = upload_file_to(
             &state,
-            &wreq::Client::new(),
-            "unused-key",
-            "private",
+            UploadPolicy {
+                config: &state.system.config.load(),
+                mode: UploadMode::Bulk,
+            },
+            UPLOAD_ENDPOINT,
             "renamed.replay",
             bytes,
             Some(2),

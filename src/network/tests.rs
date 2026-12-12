@@ -1434,6 +1434,8 @@ fn test_private_match_with_target_records_update_state_winner() {
     assert_eq!(state.game.local_team.load(Ordering::SeqCst), 0);
     assert_eq!(session.active_mode, crate::session::SessionMode::Threes);
     assert_eq!(session.wins, 1);
+    assert_eq!(session.games.len(), 1);
+    assert_eq!(session.games[0].stats.unwrap().goals, 1);
     assert_eq!(session.matches_played, 1);
     assert_eq!(
         session.mode_records[&crate::session::SessionMode::Threes].wins,
@@ -1795,7 +1797,7 @@ fn test_match_ended_then_final_update_state_records_one_result() {
         &json!({
             "MatchGuid": "guid123",
             "Players": [
-                {"Name": "Me", "PrimaryId": "Steam|1|0", "TeamNum": 0, "IsLocalPlayer": true},
+                {"Name": "Me", "PrimaryId": "Steam|1|0", "TeamNum": 0, "IsLocalPlayer": true,"Goals":2,"Shots":4,"Score":515},
                 {"Name": "Opponent", "PrimaryId": "Epic|2|0", "TeamNum": 1}
             ],
             "Game": {
@@ -1821,7 +1823,7 @@ fn test_match_ended_then_final_update_state_records_one_result() {
         &json!({
             "MatchGuid": "guid123",
             "Players": [
-                {"Name": "Me", "PrimaryId": "Steam|1|0", "TeamNum": 0, "IsLocalPlayer": true},
+                {"Name": "Me", "PrimaryId": "Steam|1|0", "TeamNum": 0, "IsLocalPlayer": true,"Goals":2,"Shots":4,"Score":515},
                 {"Name": "Opponent", "PrimaryId": "Epic|2|0", "TeamNum": 1}
             ],
             "Game": {
@@ -1838,6 +1840,10 @@ fn test_match_ended_then_final_update_state_records_one_result() {
     let session = state.game.session.load();
     assert_eq!(session.wins, 1);
     assert_eq!(session.matches_played, 1);
+    assert_eq!(session.games.len(), 1);
+    assert_eq!(session.games[0].stats.unwrap().score, 515);
+    assert_eq!(session.games[0].goals_for, 3);
+    assert_eq!(session.games[0].goals_against, 2);
 }
 
 #[test]

@@ -80,22 +80,32 @@ fn parse_cloud_metadata(
         .unwrap_or("")
         .to_string();
 
-    let team0_score = number_field_i32(&item["blue"], &["score"]);
-    let team1_score = number_field_i32(&item["orange"], &["score"]);
+    let goals = |team: &serde_json::Value| {
+        number_field_i32(team, &["goals", "score"])
+            .or_else(|| number_field_i32(&team["stats"]["core"], &["goals"]))
+    };
+    let team0_score = goals(&item["blue"]);
+    let team1_score = goals(&item["orange"]);
 
     let mut player_names = Vec::new();
-    if let Some(players) = item["blue"]["players"].as_array() {
-        for p in players {
-            if let Some(name) = p["name"].as_str() {
-                player_names.push(name.to_string());
-            }
-        }
-    }
-    if let Some(players) = item["orange"]["players"].as_array() {
-        for p in players {
-            if let Some(name) = p["name"].as_str() {
-                player_names.push(name.to_string());
-            }
+    let mut players = Vec::new();
+    for (team, side) in [(0, "blue"), (1, "orange")] {
+        for player in item[side]["players"].as_array().into_iter().flatten() {
+            let Some(name) = player["name"].as_str() else {
+                continue;
+            };
+            player_names.push(name.to_owned());
+            let core = &player["stats"]["core"];
+            players.push(crate::replay_metadata::ReplayPlayerMetadata {
+                name: name.to_owned(),
+                team: Some(team),
+                score: number_field_i32(core, &["score"]),
+                goals: number_field_i32(core, &["goals"]),
+                assists: number_field_i32(core, &["assists"]),
+                saves: number_field_i32(core, &["saves"]),
+                shots: number_field_i32(core, &["shots"]),
+                is_bot: player["bot"].as_bool(),
+            });
         }
     }
 
@@ -115,7 +125,10 @@ fn parse_cloud_metadata(
         team0_score,
         team1_score,
         player_names,
-        players: Vec::new(),
+        players,
+        overtime: item["overtime"]
+            .as_bool()
+            .or_else(|| item["overtime_seconds"].as_u64().map(|s| s > 0)),
         goals: Vec::new(),
         replay_id: id.to_string(),
         cloud_replay_id: id.to_string(),
@@ -272,12 +285,18 @@ mod tests {
     }
 
     #[test]
+    fn cloud_scores_use_goals_including_zero() {
+        let entry=parse_cloud_metadata(&serde_json::json!({"id":"match","blue":{"goals":4},"orange":{"stats":{"core":{"goals":0,"score":289}}}})).unwrap();
+        assert_eq!((entry.team0_score, entry.team1_score), (Some(4), Some(0)));
+    }
+
+    #[test]
     fn parse_cloud_metadata_ignores_scores_that_do_not_fit_i32() {
         let normal = parse_cloud_metadata(&serde_json::json!({
             "id": "ABC123",
             "blue": {
                 "score": 3,
-                "players": [{"name": "Blue"}]
+                "players": [{"name": "Blue","stats":{"core":{"goals":2}}}]
             },
             "orange": {
                 "score": 2,
@@ -286,6 +305,10 @@ mod tests {
         }))
         .expect("cloud metadata should parse");
 
+        assert_eq!(normal.players[0].goals, Some(2));
+        assert_eq!(normal.players[1].team, Some(1));
+        assert_eq!(normal.players[1].goals, None);
+        assert_eq!(normal.overtime, None);
         assert_eq!(normal.team0_score, Some(3));
         assert_eq!(normal.team1_score, Some(2));
         assert_eq!(normal.player_names, vec!["Blue", "Orange"]);

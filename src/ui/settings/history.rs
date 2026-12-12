@@ -80,16 +80,23 @@ pub(crate) fn render_history_settings_tab(
         });
     }
     ui.add_space(6.0);
+    let notes_id = ui.make_persistent_id("history_notes_only");
+    let mut notes_only = ui
+        .data(|d| d.get_temp::<bool>(notes_id))
+        .unwrap_or_default();
     ui.horizontal(|ui| {
-        let width = (ui.available_width() - 78.0).max(40.0);
+        let width = (ui.available_width() - 178.0).max(40.0);
         ui.add_sized(
             [width, 28.0],
-            egui::TextEdit::singleline(search).hint_text("Search players or platforms…"),
+            egui::TextEdit::singleline(search).hint_text("Search players, platforms or notes…"),
         );
+        ui.toggle_value(&mut notes_only, "With notes");
         if ui.button("Clear").clicked() {
             search.clear();
+            notes_only = false;
         }
     });
+    ui.data_mut(|d| d.insert_temp(notes_id, notes_only));
     let query = search.trim().to_lowercase();
     let sort_id = ui.make_persistent_id("history_sort");
     let mut sort = ui
@@ -99,16 +106,18 @@ pub(crate) fn render_history_settings_tab(
         ui,
         "history_order",
         &snapshot,
-        (query.clone(), 0, sort),
+        (query.clone(), usize::from(notes_only), sort),
         || {
             let mut indices: Vec<_> = snapshot
                 .players
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| {
-                    query.is_empty()
-                        || p.name.to_lowercase().contains(&query)
-                        || p.platform.to_lowercase().contains(&query)
+                    (!notes_only || !p.note.is_empty())
+                        && (query.is_empty()
+                            || p.name.to_lowercase().contains(&query)
+                            || p.platform.to_lowercase().contains(&query)
+                            || p.note.to_lowercase().contains(&query))
                 })
                 .map(|(index, _)| index)
                 .collect();
@@ -152,7 +161,7 @@ pub(crate) fn render_history_settings_tab(
         .collect();
 
     ui.weak(format!(
-        "{} of {} players · Click a row for details",
+        "{} of {} players · Click a row for details and notes",
         players.len(),
         snapshot.players.len()
     ));
@@ -160,7 +169,7 @@ pub(crate) fn render_history_settings_tab(
         ui.label(if snapshot.players.is_empty() {
             "No completed matches have been stored yet."
         } else {
-            "No players match your search."
+            "No players match these filters."
         });
         return;
     }
@@ -249,7 +258,12 @@ pub(crate) fn render_history_settings_tab(
                     ui.vertical(|ui| {
                         cell_text(
                             ui,
-                            format!("{} {}", if expanded { "▾" } else { "▸" }, p.name),
+                            format!(
+                                "{} {}{}",
+                                if expanded { "▾" } else { "▸" },
+                                p.name,
+                                if p.note.is_empty() { "" } else { "  · Note" }
+                            ),
                         );
                         if compact {
                             ui.weak(formatted_platform(&p.platform));
@@ -290,7 +304,13 @@ pub(crate) fn render_history_settings_tab(
         },
         |ui, index| {
             let p = players[index];
-            ui.strong(&p.name);
+            ui.horizontal(|ui| {
+                if ui.button("Copy Name").clicked() {
+                    ui.ctx().copy_text(p.name.clone());
+                }
+                ui.add(egui::Label::new(egui::RichText::new(&p.name).strong()).truncate())
+                    .on_hover_text(&p.name);
+            });
             ui.label(format!(
                 "{} · Last seen {} (local time)",
                 formatted_platform(&p.platform),
@@ -308,12 +328,119 @@ pub(crate) fn render_history_settings_tab(
                 );
             });
             ui.add_space(4.0);
-            if ui.button("Copy Name").clicked() {
-                ui.ctx().copy_text(p.name.clone());
-            }
+            note_editor(ui, state, p, snapshot.revision);
         },
     );
     ui.data_mut(|d| d.insert_temp(sort_id, sort));
+}
+
+#[derive(Clone, Default)]
+struct NoteDraft {
+    text: String,
+    saving: Option<crate::history::NoteSave>,
+    error: Option<String>,
+}
+
+fn note_editor(
+    ui: &mut egui::Ui,
+    state: &Arc<AppState>,
+    player: &crate::history::PlayerHistorySummary,
+    revision: u64,
+) {
+    let id = ui.make_persistent_id(("note", player.history_id, &player.player_key));
+    let mut draft = ui
+        .data(|d| d.get_temp::<NoteDraft>(id))
+        .unwrap_or_else(|| NoteDraft {
+            text: player.note.clone(),
+            ..Default::default()
+        });
+    if let Some(outcome) = draft.saving.as_ref().and_then(|save| save.get()) {
+        match outcome {
+            Ok(saved_revision) if *saved_revision <= revision => {
+                draft = NoteDraft {
+                    text: player.note.clone(),
+                    ..Default::default()
+                };
+            }
+            Err(message) => {
+                draft.error = Some(message.clone());
+                draft.saving = None;
+            }
+            _ => {}
+        }
+    }
+    let busy = draft.saving.is_some()
+        || state
+            .history
+            .clear_running
+            .load(std::sync::atomic::Ordering::SeqCst);
+    ui.horizontal(|ui| {
+        ui.strong("Player note");
+        ui.weak("Only on this device");
+    });
+    ui.add_enabled_ui(!busy, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(id.with("scroll"))
+            .max_height(96.)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.text)
+                        .id(id.with("text"))
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(3)
+                        .char_limit(2000)
+                        .hint_text("Add a reminder for the next time you meet…"),
+                );
+            });
+    });
+    let dirty = draft.text != player.note;
+    ui.horizontal_wrapped(|ui| {
+        let delete = draft.text.trim().is_empty();
+        let label = if delete && !player.note.is_empty() {
+            "Delete note"
+        } else {
+            "Save note"
+        };
+        if ui
+            .add_enabled(
+                !busy && dirty && (!delete || !player.note.is_empty()),
+                egui::Button::new(label),
+            )
+            .clicked()
+        {
+            draft.error = None;
+            draft.saving = Some(crate::history::start_save_note(
+                state,
+                player,
+                draft.text.clone(),
+            ));
+        }
+        if ui
+            .add_enabled(!busy && dirty, egui::Button::new("Discard"))
+            .clicked()
+        {
+            draft.text.clone_from(&player.note);
+            draft.error = None;
+        }
+        if draft.saving.is_some() {
+            ui.spinner();
+            ui.weak("Saving…");
+        } else if dirty {
+            ui.weak(format!("Unsaved · {}/2000", draft.text.chars().count()));
+        } else if !player.note.is_empty() {
+            ui.colored_label(overlay_success_color(), "Saved");
+        }
+    });
+    if let Some(message) = &draft.error {
+        status_text(ui, StatusTone::Error, message);
+    }
+    ui.data_mut(|d| {
+        if draft.text == player.note && draft.saving.is_none() {
+            d.remove::<NoteDraft>(id);
+        } else {
+            d.insert_temp(id, draft);
+        }
+    });
 }
 
 fn render_total(
@@ -448,6 +575,12 @@ mod tests {
             }));
         let players = (0..100)
             .map(|i| crate::history::PlayerHistorySummary {
+                history_id: i + 1,
+                note: if i % 5 == 0 {
+                    "Great rotations. Likes passing off the backboard.".into()
+                } else {
+                    String::new()
+                },
                 player_key: format!("player-{i:03}"),
                 name: if i == 0 {
                     "A very long player name 漢字".into()

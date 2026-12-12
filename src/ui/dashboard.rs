@@ -12,6 +12,36 @@ use super::common::contains_ignore_ascii_case;
 use super::lobby_overlay::preview_lobby_players;
 use super::monitor;
 
+// These snapshots belong only to the local replay viewer. They never enter
+// the live parser, player history, rank requests or session counters.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct ReplayPlayer {
+    pub name: Arc<str>,
+    pub team: u8,
+    pub score: u32,
+    pub goals: u32,
+    pub assists: u32,
+    pub saves: u32,
+    pub shots: u32,
+    pub damage: Option<u32>,
+    pub boost: Option<u8>,
+}
+
+#[derive(Default, PartialEq)]
+pub(super) struct ReplayBoard {
+    pub scores: [u32; 2],
+    pub seconds: Option<u32>,
+    pub overtime: bool,
+    pub players: Vec<ReplayPlayer>,
+}
+
+#[derive(Clone)]
+pub(super) struct ReplayFeed {
+    pub board: Arc<ReplayBoard>,
+    pub elapsed: u32,
+    pub playing: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct DashboardViewportState {
     placement: Option<monitor::MonitorPlacement>,
@@ -35,6 +65,7 @@ struct DashboardPlayerRow {
     assists: u32,
     saves: u32,
     shots: u32,
+    damage: Option<u32>,
     touches: u32,
     car_touches: u32,
     demos: u32,
@@ -53,11 +84,12 @@ pub(crate) fn render_dashboard_viewport(
     state: Arc<AppState>,
     config: Arc<Config>,
     viewport_state: &mut DashboardViewportState,
+    replay: Option<ReplayFeed>,
 ) {
     let placement = monitor::dashboard_placement(
         ctx,
         config.dashboard_monitor_index,
-        config.dashboard_fullscreen,
+        config.dashboard_enabled && config.dashboard_fullscreen,
     );
     let pending_fullscreen_restore = viewport_state.pending_fullscreen_restore == Some(placement);
     if viewport_state.pending_fullscreen_restore.is_some() && !pending_fullscreen_restore {
@@ -97,7 +129,12 @@ pub(crate) fn render_dashboard_viewport(
             let ctx = &root_ui.ctx().clone();
             let config = state.system.config.load();
             if ctx.input(|input| input.viewport().close_requested()) {
-                state.update_config(|config| config.dashboard_enabled = false);
+                if replay.is_some() {
+                    super::settings::replay_viewer::stop_dashboard(ctx);
+                }
+                if config.dashboard_enabled {
+                    state.update_config(|config| config.dashboard_enabled = false);
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 return;
             }
@@ -123,11 +160,194 @@ pub(crate) fn render_dashboard_viewport(
                         .inner_margin(egui::Margin::same(18)),
                 )
                 .show(root_ui, |ui| {
-                    render_dashboard(ui, &state, config.as_ref());
+                    if let Some(feed) = &replay {
+                        render_replay_dashboard(ui, feed, &config);
+                    } else {
+                        render_dashboard(ui, &state, config.as_ref());
+                    }
                 });
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         },
     );
+}
+
+pub(super) fn damage_total(values: impl Iterator<Item = Option<u32>>) -> Option<u32> {
+    let mut values = values.peekable();
+    values.peek()?;
+    values.try_fold(0u32, |sum, n| sum.checked_add(n?))
+}
+
+fn render_replay_dashboard(ui: &mut egui::Ui, feed: &ReplayFeed, config: &Config) {
+    let board = &feed.board;
+    let clock = |s: u32| format!("{}:{:02}", s / 60, s % 60);
+    ui.spacing_mut().item_spacing = egui::vec2(12., 10.);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new("REPLAY")
+                .strong()
+                .size(19.)
+                .color(egui::Color32::from_rgb(100, 225, 198)),
+        );
+        stat_pill(
+            ui,
+            if feed.playing { "PLAYING" } else { "PAUSED" },
+            clock(feed.elapsed),
+        );
+        ui.separator();
+        ui.label(
+            egui::RichText::new(format!("Blue   {}", board.scores[0]))
+                .strong()
+                .size(24.)
+                .color(team_color(0)),
+        );
+        stat_pill(
+            ui,
+            if board.overtime { "OT" } else { "CLOCK" },
+            board.seconds.map_or_else(|| "--:--".into(), clock),
+        );
+        ui.label(
+            egui::RichText::new(format!("{}   Orange", board.scores[1]))
+                .strong()
+                .size(24.)
+                .color(team_color(1)),
+        );
+        if ui
+            .button(if config.dashboard_enabled {
+                "Return to live"
+            } else {
+                "Close stats"
+            })
+            .clicked()
+        {
+            super::settings::replay_viewer::stop_dashboard(ui.ctx());
+        }
+    });
+    ui.separator();
+    if board.players.is_empty() {
+        ui.weak("Waiting for recorded player stats at this point in the replay.");
+        return;
+    }
+    let damage = board.players.iter().any(|p| p.damage.is_some());
+    egui::ScrollArea::vertical()
+        .id_salt("replay_scores")
+        .show(ui, |ui| {
+            for side in [0u8, 1] {
+                let team: Vec<_> = board.players.iter().filter(|p| p.team == side).collect();
+                let frame = egui::Frame::default()
+                    .fill(egui::Color32::from_rgb(17, 20, 27))
+                    .stroke(egui::Stroke::new(1., team_color(side).gamma_multiply(0.45)))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::same(14));
+                fixed_width_frame(ui, frame, ui.available_width(), |ui, width| {
+                    ui.label(
+                        egui::RichText::new(team_label(side))
+                            .strong()
+                            .size(18.)
+                            .color(team_color(side)),
+                    );
+                    if let Some(total) = damage_total(team.iter().map(|p| p.damage)) {
+                        ui.label(format!("Damage  {total}"));
+                    }
+                    let boost_space = if config.dashboard_show_boost {
+                        140.
+                    } else {
+                        0.
+                    };
+                    let stat_width = ((width - boost_space) * 0.12).clamp(52., 155.);
+                    let columns = if damage { 6. } else { 5. };
+                    let name_width = (width - columns * (stat_width + 14.) - boost_space).max(120.);
+                    egui::Grid::new(("replay_players", side))
+                        .striped(true)
+                        .spacing(egui::vec2(14., 8.))
+                        .show(ui, |ui| {
+                            table_header(ui, "Player", name_width);
+                            for label in ["Score", "Goals", "Assists", "Saves", "Shots"]
+                                .into_iter()
+                                .chain(damage.then_some("Damage"))
+                            {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(stat_width, 20.),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(stat_width);
+                                        ui.label(
+                                            egui::RichText::new(label)
+                                                .size(12.)
+                                                .strong()
+                                                .color(egui::Color32::from_gray(170)),
+                                        );
+                                    },
+                                );
+                            }
+                            if config.dashboard_show_boost {
+                                table_header(ui, "Boost", 120.);
+                            }
+                            ui.end_row();
+                            for p in team {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(name_width, 24.),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_width(name_width);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(p.name.as_ref())
+                                                    .size(16.)
+                                                    .color(egui::Color32::from_gray(224)),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(p.name.as_ref());
+                                    },
+                                );
+                                for value in [p.score, p.goals, p.assists, p.saves, p.shots] {
+                                    number_cell(ui, value, stat_width);
+                                }
+                                if damage {
+                                    if let Some(value) = p.damage {
+                                        number_cell(ui, value, stat_width);
+                                    } else {
+                                        table_header(ui, "—", stat_width);
+                                    }
+                                }
+                                if config.dashboard_show_boost {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(120., 24.),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| render_boost(ui, p.boost),
+                                    );
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+            }
+            if config.dashboard_show_team_comparison {
+                ui.label(egui::RichText::new("Team totals for players on the scoreboard").strong());
+                ui.columns(4, |columns| {
+                    let mut totals = [[0u32; 4]; 2];
+                    for p in &board.players {
+                        let team = &mut totals[p.team as usize];
+                        for (sum, value) in
+                            team.iter_mut().zip([p.score, p.assists, p.saves, p.shots])
+                        {
+                            *sum = sum.saturating_add(value);
+                        }
+                    }
+                    for (index, label) in ["Score", "Assists", "Saves", "Shots"].iter().enumerate()
+                    {
+                        let col = &mut columns[index];
+                        comparison_tile(
+                            col,
+                            label,
+                            totals[0][index],
+                            totals[1][index],
+                            col.available_width(),
+                        );
+                    }
+                });
+            }
+        });
 }
 
 pub(crate) fn render_dashboard(ui: &mut egui::Ui, state: &Arc<AppState>, config: &Config) {
@@ -1126,6 +1346,9 @@ fn render_player_table(
     fixed_width_frame(ui, frame, target_width, |ui, _inner_width| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(title).strong().size(20.0).color(accent));
+            if let Some(total) = damage_total(rows.iter().map(|r| r.damage)) {
+                ui.colored_label(accent, format!("Damage  {total}"));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(format!("{} players", rows.len()));
             });
@@ -1461,6 +1684,14 @@ fn render_player_name(ui: &mut egui::Ui, row: &DashboardPlayerRow, max_width: f3
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                if let Some(damage) = row.damage {
+                    ui.label(
+                        egui::RichText::new(format!("{damage} DMG"))
+                            .strong()
+                            .color(team_color(row.team)),
+                    )
+                    .on_hover_text("Dropshot floor damage");
+                }
                 ui.add(
                     egui::Image::new(super::lobby_overlay::platform_icon_for(
                         &row.platform,
@@ -2148,6 +2379,12 @@ fn build_dashboard_rows(
                 assists: player.assists,
                 saves: player.saves,
                 shots: player.shots,
+                damage: match context.mode {
+                    SessionMode::Dropshot | SessionMode::OtherPlaylist(37) => {
+                        player.dropshot_damage
+                    }
+                    _ => None,
+                },
                 touches: player.touches,
                 car_touches: player.car_touches,
                 demos: player.demos,
@@ -2290,6 +2527,79 @@ fn short_match_id(match_id: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn viewer_replay_dashboard_layout() {
+        replay_dashboard_layout(false);
+    }
+    #[test]
+    fn viewer_dropshot_dashboard_layout() {
+        replay_dashboard_layout(true);
+    }
+    fn replay_dashboard_layout(dropshot: bool) {
+        let players = ["River", "Finch", "Nova", "Orion", "Flint", "Ember"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| ReplayPlayer {
+                name: name.into(),
+                team: (i / 3) as u8,
+                score: [335, 213, 98, 260, 144, 80][i],
+                goals: [1, 1, 0, 1, 0, 0][i],
+                assists: [1, 0, 1, 0, 1, 0][i],
+                saves: [2, 1, 0, 1, 0, 1][i],
+                shots: [3, 2, 1, 3, 1, 1][i],
+                damage: dropshot.then_some([18, 12, 4, 20, 8, 0][i]),
+                boost: [Some(72), Some(18), Some(41), Some(92), None, Some(55)][i],
+            })
+            .collect();
+        let feed = ReplayFeed {
+            elapsed: 182,
+            playing: false,
+            board: Arc::new(ReplayBoard {
+                players,
+                scores: [2, 1],
+                seconds: Some(136),
+                overtime: false,
+            }),
+        };
+        for size in [[960., 540.], [1200., 720.]] {
+            let ctx = egui::Context::default();
+            let mut renderer = crate::ui::review_renderer::ReviewRenderer::default();
+            for i in 0..3 {
+                let output = crate::ui::review_renderer::run_ui(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                        ..Default::default()
+                    },
+                    |root| {
+                        egui::CentralPanel::default()
+                            .frame(
+                                egui::Frame::NONE
+                                    .fill(egui::Color32::from_rgb(10, 12, 16))
+                                    .inner_margin(18),
+                            )
+                            .show(root, |ui| {
+                                render_replay_dashboard(ui, &feed, &Config::default());
+                                if i == 2 {
+                                    assert!(ui.min_rect().right() <= size[0]);
+                                }
+                            });
+                    },
+                );
+                let path = std::env::var_os("RL_VIEWER_PREVIEW")
+                    .filter(|_| i == 2)
+                    .map(|dir| {
+                        std::path::Path::new(&dir).join(format!(
+                            "{}-{}.png",
+                            if dropshot { "damage" } else { "stats" },
+                            size[0]
+                        ))
+                    });
+                renderer.capture(&ctx, &output, size, path.as_deref());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn unchanged_dashboard_uses_slow_fallback_in_its_own_viewport() {
         let state = AppState::new();
@@ -2303,6 +2613,7 @@ mod tests {
                 state.clone(),
                 state.system.config.load_full(),
                 &mut viewport_state,
+                None,
             );
         });
         let id = crate::ui_repaint::dashboard_viewport_id();
@@ -2685,6 +2996,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dropshot_damage_only_appears_in_matching_modes_and_complete_totals() {
+        assert_eq!(damage_total([Some(0), Some(17)].into_iter()), Some(17));
+        assert_eq!(damage_total([Some(9), None].into_iter()), None);
+        assert_eq!(damage_total(std::iter::empty()), None);
+        let mut p = player("River", 0, 150, true);
+        p.dropshot_damage = Some(13);
+        for (mode, expected) in [
+            (SessionMode::Dropshot, Some(13)),
+            (SessionMode::OtherPlaylist(37), Some(13)),
+            (SessionMode::Hoops, None),
+        ] {
+            let rows = build_dashboard_rows(
+                std::iter::once(&p),
+                rows_context(
+                    &Config::default(),
+                    mode,
+                    Some(0),
+                    false,
+                    None,
+                    &HashMap::new(),
+                ),
+            );
+            assert_eq!(rows[0].damage, expected);
+        }
+    }
     #[test]
     fn dashboard_rows_sort_by_team_local_score_and_name() {
         let config = Config::default();

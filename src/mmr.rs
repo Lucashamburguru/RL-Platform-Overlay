@@ -1176,6 +1176,7 @@ fn complete_local_mmr_refresh(
 
         match &result {
             Ok(snapshot) => {
+                next.observe_ratings(snapshot, state.game.session.load().matches_played);
                 next.previous = next.current.take();
                 next.current = Some(snapshot.clone());
                 next.last_updated_unix_ms = crate::stats_api::now_ms();

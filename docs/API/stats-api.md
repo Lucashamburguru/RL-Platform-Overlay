@@ -962,3 +962,16 @@ Observe that the platform prefixes returned in the raw socket stream are case-se
 
 To avoid parsing mismatches, prefix matching must be normalized case-insensitively (e.g. converting to lowercase before evaluating).
 
+
+
+### Optional Dropshot damage
+
+The live parser accepts nonnegative player counters named `MatchBreakoutDamage`,
+`BreakoutDamage`, `DropshotDamage` or `Damage` (including lower camel case).
+This is defensive support for optional fields. Availability in live game
+packets has not been verified. The dashboard uses them only for Dropshot and
+Dropshot Rumble. It never substitutes shots, points or touches for damage.
+
+Local replay playback independently reads the cumulative replicated property
+`TAGame.PRI_TA:MatchBreakoutDamage`. This was verified with the
+[public Dropshot replay](https://github.com/rlrml/subtr-actor/blob/HEAD/assets/replay-format-2026-06-19-v868-32-net11-dropshot-breakout.replay).
