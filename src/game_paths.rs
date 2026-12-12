@@ -63,10 +63,15 @@ impl GamePaths {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"));
         let custom = std::env::var_os("RL_OVERLAY_WINE_PREFIX").map(PathBuf::from);
-        Self::discover_at(&home, &config, custom.as_deref())
+        Self::discover_at(&home, &config, custom.as_deref(), true)
     }
 
-    fn discover_at(home: &Path, config: &Path, custom_prefix: Option<&Path>) -> Self {
+    fn discover_at(
+        home: &Path,
+        config: &Path,
+        custom_prefix: Option<&Path>,
+        include_system_paths: bool,
+    ) -> Self {
         let mut found = Self::default();
         let mut steamapps = Vec::new();
         for steam in [
@@ -74,8 +79,10 @@ impl GamePaths {
             home.join(".steam/steam"),
             home.join(".steam/root"),
             home.join(".var/app/com.valvesoftware.Steam/data/Steam"),
-            PathBuf::from("C:/Program Files (x86)/Steam"),
-        ] {
+        ]
+        .into_iter()
+        .chain(include_system_paths.then(|| PathBuf::from("C:/Program Files (x86)/Steam")))
+        {
             push_existing(&mut steamapps, steam.join("steamapps"));
             if let Some(vdf) = read_small(&steam.join("steamapps/libraryfolders.vdf")) {
                 for library in library_paths(&vdf) {
@@ -86,12 +93,15 @@ impl GamePaths {
         for library in &steamapps {
             found.add_install(library.join("common/rocketleague"));
         }
-        found.add_install(PathBuf::from("C:/Program Files/Epic Games/rocketleague"));
+        if include_system_paths {
+            found.add_install(PathBuf::from("C:/Program Files/Epic Games/rocketleague"));
+        }
         found.add_install(home.join("Games/Heroic/rocketleague"));
         found.add_documents(home.join("Documents"));
         found.add_documents(home.join("OneDrive/Documents"));
         for key in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
-            if cfg!(windows)
+            if include_system_paths
+                && cfg!(windows)
                 && let Some(root) = std::env::var_os(key)
             {
                 found.add_documents(PathBuf::from(root).join("Documents"));
@@ -194,7 +204,7 @@ mod tests {
         let custom = root.path().join("bottles");
         let extra = custom.join("drive_c/users/other/Documents/My Games/Rocket League/TAGame");
         std::fs::create_dir_all(extra.join("Demos")).unwrap();
-        let found = GamePaths::discover_at(&home, &home.join(".config"), Some(&custom));
+        let found = GamePaths::discover_at(&home, &home.join(".config"), Some(&custom), false);
         assert_eq!(found.installations.len(), 1);
         assert!(found.data_dirs.contains(&data.canonicalize().unwrap()));
         assert!(found.data_dirs.contains(&extra.canonicalize().unwrap()));
@@ -216,7 +226,7 @@ mod tests {
             serde_json::json!({"Sugar": {"winePrefix": prefix}}).to_string(),
         )
         .unwrap();
-        let found = GamePaths::discover_at(home, &config, Some(&prefix));
+        let found = GamePaths::discover_at(home, &config, Some(&prefix), false);
         assert_eq!(found.data_dirs, vec![data.canonicalize().unwrap()]);
     }
 }
