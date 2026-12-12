@@ -99,8 +99,12 @@ Set `PacketSendRate` to a value greater than `0`, for example `30.0`.
   folder, open **Uploader**. The viewer reads local files without a Ballchasing
   account or a running game.
   Switch between **Top down** and **3D orbit**. Drag to rotate the 3D view,
-  adjust the zoom, scrub the timeline, or select a goal to see the previous
-  five seconds. Toggle the ball trail in either view. In 3D, turn on **Height
+  adjust the zoom, or use **Follow** in either view to track the ball or a player.
+  **Keep ball in view** frames both the selected player and the ball. If the car
+  disappears, the camera follows the ball until the player returns.
+  Drag the timeline to pause and seek. Use **-1f** and **+1f** to step through
+  recorded frames. Select a colored goal marker or scorer to watch from five
+  seconds before the goal. Toggle the ball trail in either view. In 3D, turn on **Height
   guides** to see where airborne objects are above the field.
   Player cars use original team-colored models chosen from recorded body IDs.
   The viewer uses the active team's preset when available and a generic sports

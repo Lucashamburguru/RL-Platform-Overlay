@@ -6,7 +6,14 @@ use std::{collections::HashMap, io::Read, path::Path, sync::Arc};
 pub(super) struct Clip {
     pub hoops: bool,
     pub frames: Vec<Sample>,
-    pub goals: Vec<f32>,
+    pub goals: Vec<Goal>,
+    pub players: Vec<(usize, String)>,
+}
+
+pub(super) struct Goal {
+    pub time: f32,
+    pub team: Option<i32>,
+    pub scorer: String,
 }
 
 pub(super) struct Sample {
@@ -19,6 +26,7 @@ pub(super) struct Sample {
 pub(super) struct Body {
     pub style: super::cars::Style,
     pub serial: usize,
+    pub player: Option<usize>,
     pub ball: bool,
     pub position: [f32; 3],
     pub forward: [f32; 3],
@@ -29,6 +37,7 @@ pub(super) struct Body {
 
 #[derive(Default)]
 struct Actor {
+    serial: usize,
     body: Option<Body>,
     player: Option<ActorId>,
     team: Option<ActorId>,
@@ -145,6 +154,7 @@ impl Clip {
         let mut frames = Vec::new();
         let mut actors = HashMap::<ActorId, Actor>::new();
         let mut serial = 0;
+        let mut players = std::collections::BTreeMap::new();
         let mut samples = 0;
         let object = |id: boxcars::ObjectId| {
             replay
@@ -181,13 +191,17 @@ impl Clip {
             }
             for spawn in frame.new_actors {
                 let kind = object(spawn.object_id);
-                let mut actor = Actor::default();
+                serial += 1;
+                let mut actor = Actor {
+                    serial,
+                    ..Default::default()
+                };
                 let ball = kind.starts_with("Archetypes.Ball.");
                 if ball || kind.starts_with("Archetypes.Car.") {
-                    serial += 1;
                     actor.body = Some(Body {
                         style: Default::default(),
                         serial,
+                        player: None,
                         ball,
                         position: [0.; 3],
                         forward: [1., 0., 0.],
@@ -297,12 +311,30 @@ impl Clip {
                     continue;
                 };
                 if let Some(player) = actor.player.and_then(|id| actors.get(&id)) {
+                    body.player = Some(player.serial);
                     body.name = player.name.clone();
                     body.team = player
                         .team
                         .and_then(|id| actors.get(&id))
                         .and_then(|team| team.side);
                     body.style = player.style(body.team);
+                    if !body.ball && !body.name.is_empty() && players.len() < 64 {
+                        players.entry(player.serial).or_insert_with(|| {
+                            let side = match body.team {
+                                Some(0) => "Blue",
+                                Some(1) => "Orange",
+                                _ => "Player",
+                            };
+                            format!(
+                                "{side} · {}",
+                                body.name
+                                    .chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(22)
+                                    .collect::<String>()
+                            )
+                        });
+                    }
                 }
                 samples += 1;
                 if samples > 1_000_000 || bodies.len() >= 64 {
@@ -330,12 +362,24 @@ impl Clip {
         let goals = info
             .goals
             .iter()
-            .filter_map(|g| frames.get(usize::try_from(g.frame?).ok()?).map(|f| f.time))
+            .filter_map(|g| {
+                frames.get(usize::try_from(g.frame?).ok()?).map(|f| Goal {
+                    time: f.time,
+                    team: g.team,
+                    scorer: g
+                        .player_name
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(32)
+                        .collect(),
+                })
+            })
             .collect();
         Ok(Self {
             hoops,
             frames,
             goals,
+            players: players.into_iter().collect(),
         })
     }
 
@@ -347,6 +391,19 @@ impl Clip {
         self.frames
             .partition_point(|f| f.time <= time)
             .saturating_sub(1)
+    }
+
+    pub fn step(&self, time: f32, forward: bool) -> f32 {
+        let index = if forward {
+            self.frames
+                .partition_point(|f| f.time <= time)
+                .min(self.frames.len() - 1)
+        } else {
+            self.frames
+                .partition_point(|f| f.time < time)
+                .saturating_sub(1)
+        };
+        self.frames[index].time
     }
 
     pub fn board_at(&self, time: f32) -> Arc<ReplayBoard> {
@@ -515,6 +572,7 @@ mod tests {
     fn viewer_local_file() {
         let path = std::env::var_os("RL_VIEWER_TEST_FILE").expect("set RL_VIEWER_TEST_FILE");
         let clip = Clip::load(Path::new(&path)).unwrap();
+        assert!(!clip.players.is_empty());
         super::super::field::check_motion(&clip, clip.frames.iter().map(|f| f.time));
         let current = clip.board_at(clip.duration() * 0.45);
         eprintln!(

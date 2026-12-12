@@ -408,6 +408,7 @@ fn viewer_car_lineup() {
                     up: [0., 0., 1.],
                     position: [0.; 3],
                     serial: i,
+                    player: Some(i),
                     team: None,
                     ball: false,
                     name: Default::default(),

@@ -1,10 +1,33 @@
 //! Project recorded 3D coordinates into a schematic arena.
-use super::{Controls, clip::Clip};
+use super::{
+    Controls, Focus,
+    clip::{Body, Clip},
+};
 use eframe::egui::{self, Color32 as Color, Painter, Pos2, Rect, Shape, Stroke, vec2};
 
 const BLUE: Color = Color::from_rgb(80, 181, 255);
 const ORANGE: Color = Color::from_rgb(255, 158, 68);
 const LINE: Color = Color::from_rgb(88, 134, 149);
+
+// Sample symmetrically in replay time. Scrubbing and playback at any speed
+// produce the same camera, without carrying momentum across a reset.
+pub(super) fn tracked_position(clip: &Clip, body: &Body, time: f32) -> [f32; 3] {
+    let mut center = body.position;
+    for dt in [-0.08, -0.04, 0.04, 0.08] {
+        let sample = time + dt;
+        if sample < 0. || sample > clip.duration() {
+            continue;
+        }
+        if let Some(other) = clip.at(sample).iter().find(|b| b.serial == body.serial)
+            && (0..3).all(|i| (other.position[i] - body.position[i]).abs() < 650.)
+        {
+            for (i, v) in center.iter_mut().enumerate() {
+                *v += (other.position[i] - body.position[i]) * 0.18;
+            }
+        }
+    }
+    center
+}
 
 pub(super) fn paint(p: &Painter, rect: Rect, controls: &Controls, clip: &Clip) {
     let mut bodies = clip.at(controls.time);
@@ -45,11 +68,36 @@ pub(super) fn paint(p: &Painter, rect: Rect, controls: &Controls, clip: &Clip) {
             }
         }
     }
-    let scale = ((rect.width() - 24.) / bounds.width())
+    bodies.sort_by(|a, b| view(a.position).1.total_cmp(&view(b.position).1));
+    let ball = bodies.iter().find(|b| b.ball);
+    let player = match controls.focus {
+        Focus::Player(id) => bodies.iter().find(|b| !b.ball && b.player == Some(id)),
+        _ => None,
+    };
+    let target = match controls.focus {
+        Focus::Field => None,
+        _ => player.or(ball),
+    };
+    let mut center = bounds.center().to_vec2();
+    let mut scale = ((rect.width() - 24.) / bounds.width())
         .min((rect.height() - 26.) / bounds.height())
         .max(0.001)
         * if orbit { controls.zoom } else { 1. };
-    let at = |v| rect.center() + (view(v).0 - bounds.center().to_vec2()) * scale;
+    if let Some(target) = target {
+        center = view(tracked_position(clip, target, controls.time)).0;
+        scale *= 2.2;
+        if let (Some(_), Some(ball)) = (player, ball)
+            && controls.include_ball
+        {
+            let delta = view(tracked_position(clip, ball, controls.time)).0 - center;
+            center += delta * 0.5;
+            // Leave room for names and for the smoothing offset.
+            scale = scale
+                .min(rect.width() * 0.78 / delta.x.abs().max(1.))
+                .min(rect.height() * 0.70 / delta.y.abs().max(1.));
+        }
+    }
+    let at = |v| rect.center() + (view(v).0 - center) * scale;
     p.rect_filled(rect, 8., Color::from_rgb(10, 19, 31));
     let line = |a, b, color, width| {
         p.line_segment([at(a), at(b)], Stroke::new(width, color));
@@ -59,7 +107,6 @@ pub(super) fn paint(p: &Painter, rect: Rect, controls: &Controls, clip: &Clip) {
     } else {
         soccer_field(p, &at);
     }
-    bodies.sort_by(|a, b| view(a.position).1.total_cmp(&view(b.position).1));
     for body in &bodies {
         let [x, y, z] = body.position;
         let ground = at([x, y, 0.]);
@@ -117,13 +164,19 @@ pub(super) fn paint(p: &Painter, rect: Rect, controls: &Controls, clip: &Clip) {
             Some(1) => ORANGE,
             _ => Color::LIGHT_GRAY,
         };
-        let car_size = (scale * 153.).clamp(5., 19.);
+        // Bound the projected marker, including perspective near the camera.
+        let magnification = if orbit {
+            19000. / (19000. - view(body.position).1).clamp(5000., 19000.)
+        } else {
+            1.
+        };
+        let car_size = (scale * 153.).clamp(5., 15.5 / magnification.min(3.));
+        if player.is_some_and(|b| b.serial == body.serial) {
+            p.circle_stroke(pos, car_size * 1.45 + 4., Stroke::new(2., Color::WHITE));
+        }
         super::cars::paint(p, body, color, orbit, car_size / scale, |v| {
             let (offset, depth) = view(v);
-            (
-                rect.center() + (offset - bounds.center().to_vec2()) * scale,
-                depth,
-            )
+            (rect.center() + (offset - center) * scale, depth)
         });
         if controls.names && !body.name.is_empty() {
             let text: String = body
@@ -155,6 +208,15 @@ pub(super) fn paint(p: &Painter, rect: Rect, controls: &Controls, clip: &Clip) {
             p.galley(label.min + vec2(4., 2.), galley, color);
         }
     }
+    if matches!(controls.focus, Focus::Player(_)) && player.is_none() {
+        p.text(
+            rect.right_top() + vec2(-9., 7.),
+            egui::Align2::RIGHT_TOP,
+            "Waiting for player",
+            egui::FontId::proportional(12.),
+            Color::WHITE,
+        );
+    }
     if orbit {
         p.text(
             Pos2::new(rect.left() + 9., rect.top() + 7.),
@@ -175,8 +237,14 @@ pub(super) fn check_motion(clip: &Clip, times: impl Iterator<Item = f32>) {
     let mut worst = 0.0_f32;
     let mut bad = 0;
     let mut checked = 0;
-    for time in times {
+    for (index, time) in times.enumerate() {
+        let focus = match (index % 3, clip.players.first()) {
+            (1, Some((id, _))) => Focus::Player(*id),
+            (2, Some(_)) => Focus::Ball,
+            _ => Focus::Field,
+        };
         let controls = Controls {
+            focus,
             time,
             orbit: true,
             names: false,
@@ -237,6 +305,7 @@ fn viewer_rotating_cars_stay_within_marker_bounds() {
                 bodies: vec![Body {
                     style: super::cars::Style::from_id([23, 4284, 403, 22, 30, 24, 0][i % 7]),
                     serial: 1,
+                    player: None,
                     ball: false,
                     position: [0., 0., 30.],
                     forward: [c, s, 0.],
@@ -251,6 +320,7 @@ fn viewer_rotating_cars_stay_within_marker_bounds() {
         hoops: false,
         frames,
         goals: vec![],
+        players: vec![],
     };
     check_motion(&clip, clip.frames.iter().map(|f| f.time));
 }

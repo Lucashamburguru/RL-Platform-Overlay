@@ -21,6 +21,13 @@ struct Viewer {
     visible_pass: Option<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Field,
+    Ball,
+    Player(usize),
+}
+
 #[derive(Clone)]
 struct Controls {
     time: f32,
@@ -30,6 +37,8 @@ struct Controls {
     guides: bool,
     trail: bool,
     orbit: bool,
+    focus: Focus,
+    include_ball: bool,
     yaw: f32,
     pitch: f32,
     zoom: f32,
@@ -45,6 +54,8 @@ impl Default for Controls {
             guides: false,
             trail: true,
             orbit: false,
+            focus: Focus::Field,
+            include_ball: true,
             yaw: 0.32,
             pitch: 0.76,
             zoom: 1.,
@@ -325,7 +336,81 @@ fn clock(seconds: f32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+impl clip::Goal {
+    fn color(&self) -> egui::Color32 {
+        match self.team {
+            Some(0) => egui::Color32::from_rgb(80, 181, 255),
+            Some(1) => egui::Color32::from_rgb(255, 158, 68),
+            _ => egui::Color32::WHITE,
+        }
+    }
+    fn label(&self) -> String {
+        format!(
+            "{}  {}",
+            clock(self.time),
+            if self.scorer.is_empty() {
+                "Goal"
+            } else {
+                &self.scorer
+            }
+        )
+    }
+}
+
 impl Controls {
+    fn timeline(&mut self, ui: &mut egui::Ui, clip: &Clip) {
+        let end = clip.duration();
+        ui.horizontal(|ui| {
+            ui.monospace(clock(self.time));
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2((ui.available_width() - 60.).max(36.), 30.),
+                egui::Sense::click_and_drag(),
+            );
+            let bar = rect.shrink2(egui::vec2(6., 12.));
+            let x = |t: f32| bar.left() + t / end * bar.width();
+            let y = bar.center().y;
+            let p = ui.painter();
+            p.rect_filled(bar, 3., egui::Color32::from_rgb(55, 71, 93));
+            let accent = egui::Color32::from_rgb(101, 200, 255);
+            p.rect_filled(
+                egui::Rect::from_min_max(bar.min, egui::pos2(x(self.time), bar.bottom())),
+                3.,
+                accent,
+            );
+            for goal in &clip.goals {
+                let mark =
+                    egui::Rect::from_center_size(egui::pos2(x(goal.time), y), egui::vec2(4., 18.));
+                p.rect_filled(mark, 2., goal.color());
+            }
+            p.circle_filled(egui::pos2(x(self.time), y), 5., egui::Color32::WHITE);
+            if let Some(pos) = response
+                .interact_pointer_pos()
+                .or_else(|| response.hover_pos())
+            {
+                let time = ((pos.x - bar.left()) / bar.width()).clamp(0., 1.) * end;
+                let dist = |g: &clip::Goal| (x(g.time) - pos.x).abs();
+                let goal = clip
+                    .goals
+                    .iter()
+                    .filter(|g| dist(g) < 6.)
+                    .min_by(|a, b| dist(a).total_cmp(&dist(b)));
+                if response.clicked()
+                    && let Some(g) = goal
+                {
+                    self.time = (g.time - 5.).max(0.);
+                    self.playing = true;
+                } else if response.clicked() || response.dragged() {
+                    self.time = time;
+                    self.playing = false;
+                }
+                response.on_hover_text_at_pointer(
+                    goal.map_or_else(|| clock(time), |g| format!("{} · Watch lead-up", g.label())),
+                );
+            }
+            ui.monospace(clock(end));
+        });
+    }
+
     fn advance(&mut self, delta: f32, end: f32) {
         if self.playing {
             self.time = (self.time + delta * self.speed).min(end);
@@ -342,9 +427,36 @@ impl Controls {
             ui.selectable_value(&mut self.orbit, false, "Top down");
             ui.selectable_value(&mut self.orbit, true, "3D orbit");
             ui.separator();
+            ui.label("Follow");
+            let label = match self.focus {
+                Focus::Field => "Full field",
+                Focus::Ball => "Ball",
+                Focus::Player(id) => clip
+                    .players
+                    .iter()
+                    .find(|(n, _)| *n == id)
+                    .map_or("Player", |(_, name)| name.as_str()),
+            };
+            egui::ComboBox::from_id_salt("follow_target")
+                .width(144.)
+                .truncate()
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.focus, Focus::Field, "Full field");
+                    ui.selectable_value(&mut self.focus, Focus::Ball, "Ball");
+                    for (id, name) in &clip.players {
+                        ui.selectable_value(&mut self.focus, Focus::Player(*id), name);
+                    }
+                });
+            if matches!(self.focus, Focus::Player(_)) {
+                ui.checkbox(&mut self.include_ball, "Keep ball in view");
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.names, "Names");
             ui.checkbox(&mut self.trail, "Ball trail");
             if self.orbit {
+                ui.spacing_mut().slider_width = 100.;
                 ui.checkbox(&mut self.guides, "Height guides")
                     .on_hover_text("Draw a line from airborne cars and the ball to the ground");
                 if ui.button("Reset camera").clicked() {
@@ -352,6 +464,7 @@ impl Controls {
                     self.yaw = defaults.yaw;
                     self.pitch = defaults.pitch;
                     self.zoom = 1.;
+                    self.focus = Focus::Field;
                 }
                 ui.add(
                     egui::Slider::new(&mut self.zoom, 0.7..=2.5)
@@ -378,16 +491,7 @@ impl Controls {
             self.pitch = (self.pitch + delta.y * 0.008).clamp(0.15, 1.48);
         }
         field::paint(&ui.painter_at(rect), rect, self, clip);
-        ui.horizontal(|ui| {
-            ui.monospace(clock(self.time));
-            ui.spacing_mut().slider_width = (ui.available_width() - 58.).max(50.);
-            ui.add(
-                egui::Slider::new(&mut self.time, 0.0..=end)
-                    .show_value(false)
-                    .smart_aim(false),
-            );
-            ui.monospace(clock(end));
-        });
+        self.timeline(ui, clip);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(if self.playing {
@@ -411,6 +515,16 @@ impl Controls {
                 self.time = (self.time + 5.).min(end);
             }
             ui.separator();
+            for (forward, label, hint) in [
+                (false, "-1f", "Previous recorded frame"),
+                (true, "+1f", "Next recorded frame"),
+            ] {
+                if ui.button(label).on_hover_text(hint).clicked() {
+                    self.playing = false;
+                    self.time = clip.step(self.time, forward);
+                }
+            }
+            ui.separator();
             for speed in [0.25, 0.5, 1., 1.5, 2.] {
                 ui.selectable_value(&mut self.speed, speed, format!("{speed}x"));
             }
@@ -419,13 +533,13 @@ impl Controls {
         if !clip.goals.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.weak("Goals");
-                for &time in &clip.goals {
+                for goal in &clip.goals {
                     if ui
-                        .small_button(clock(time))
+                        .small_button(egui::RichText::new(goal.label()).color(goal.color()))
                         .on_hover_text("Watch from five seconds before the goal")
                         .clicked()
                     {
-                        self.time = (time - 5.).max(0.);
+                        self.time = (goal.time - 5.).max(0.);
                         self.playing = true;
                     }
                 }
@@ -447,6 +561,7 @@ mod tests {
         let body = |serial, x| Body {
             style: Default::default(),
             serial,
+            player: Some(serial),
             position: [x, 0., 0.],
             forward: [1., 0., 0.],
             up: [0., 0., 1.],
@@ -457,6 +572,7 @@ mod tests {
         let clip = Clip {
             hoops: false,
             goals: vec![],
+            players: vec![],
             frames: vec![
                 Sample {
                     board: Default::default(),
@@ -470,6 +586,19 @@ mod tests {
                 },
             ],
         };
+        assert_eq!(
+            field::tracked_position(&clip, &clip.frames[0].bodies[2], 0.)[0],
+            40.
+        );
+        assert_eq!(
+            field::tracked_position(&clip, &clip.frames[1].bodies[1], 0.1)[0],
+            55.
+        );
+        assert_eq!(clip.step(0.05, true), 0.1);
+        assert_eq!(clip.step(0.05, false), 0.);
+        assert_eq!(clip.step(0., false), 0.);
+        assert_eq!(clip.step(0.1, true), 0.1);
+        assert_eq!(clip.step(0.1, false), 0.);
         let mid = clip.at(0.05);
         assert_eq!(mid[0].position[0], 20.);
         assert_eq!(mid[1].position[0], 5.);
@@ -508,6 +637,7 @@ mod tests {
                 },
             ],
             goals: vec![],
+            players: vec![],
         };
         assert_eq!(clip.board_at(5.).scores, [1, 0]);
         assert_eq!(clip.board_at(4.99).scores, [0, 0]);
@@ -562,6 +692,7 @@ mod tests {
             bodies.push(Body {
                 style: cars::Style::from_id([23, 4284, 403, 30, 0][i]),
                 serial: i,
+                player: Some(i),
                 ball: i == 4,
                 position: if hoops {
                     [position[0] * 0.8, position[1] * 0.75, position[2]]
@@ -588,12 +719,26 @@ mod tests {
                     board: Default::default(),
                 },
             ],
-            goals: vec![42., 172., 245.],
+            goals: [(42., 0, "Nova"), (172., 1, "Aspen"), (245., 0, "Flint")]
+                .into_iter()
+                .map(|(time, team, name)| clip::Goal {
+                    time,
+                    team: Some(team),
+                    scorer: name.into(),
+                })
+                .collect(),
+            players: vec![(2, "Orange · Aspen".into())],
         };
-        for orbit in [false, true] {
+        for (orbit, focus) in [
+            (false, Focus::Field),
+            (true, Focus::Field),
+            (true, Focus::Player(2)),
+            (false, Focus::Ball),
+        ] {
             let size = [800., 650.];
             let mut controls = Controls {
                 orbit,
+                focus,
                 time: 98.,
                 playing: false,
                 ..Default::default()
@@ -614,6 +759,10 @@ mod tests {
             );
             let path = std::env::var_os("RL_VIEWER_PREVIEW").map(|dir| {
                 Path::new(&dir).join(match (hoops, orbit) {
+                    (false, _) if matches!(focus, Focus::Player(_)) => "player.png",
+                    (false, _) if focus == Focus::Ball => "ball.png",
+                    (true, _) if matches!(focus, Focus::Player(_)) => "hoops-player.png",
+                    (true, _) if focus == Focus::Ball => "hoops-ball.png",
                     (true, true) => "hoops-orbit.png",
                     (true, false) => "hoops-top.png",
                     (false, true) => "orbit.png",
