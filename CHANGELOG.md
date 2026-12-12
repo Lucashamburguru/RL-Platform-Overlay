@@ -6,6 +6,10 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+---
+
+## [0.1.66] - 2026-12-12
+
 ### Added
 
 - **Session** shows wins, losses, trends, and a match log since you started the app. Compare your average stats in wins and losses. Check the change in MMR for each ranked playlist.
