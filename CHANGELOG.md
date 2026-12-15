@@ -6,6 +6,10 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+---
+
+## [0.1.67] - 2026-12-15
+
 ### Added
 
 - **Tournaments** shows the schedule for your region. Select the 12-hour or 24-hour clock. You can set HUD reminders for 15 minutes and 5 minutes before each start.
