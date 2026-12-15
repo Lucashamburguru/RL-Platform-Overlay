@@ -867,15 +867,19 @@ pub fn start_mmr_fetch_task(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut fetching_players = std::collections::HashSet::new();
         let mut mmr_cache: HashMap<String, MmrCacheEntry> = HashMap::new();
-        let mut failed_fetches: HashMap<String, Instant> = HashMap::new();
+        let mut failed_fetches = Arc::new(HashMap::<String, Instant>::new());
         let mut cooldown_until = None;
 
         loop {
             // Bound lookup frequency even when lobby state changes rapidly.
             sleep(Duration::from_secs(2)).await;
 
-            // Clean up expired entries in failed_fetches
-            failed_fetches.retain(|_, &mut instant| Instant::now() < instant);
+            let now = Instant::now();
+            if failed_fetches.values().any(|&deadline| deadline <= now) {
+                Arc::make_mut(&mut failed_fetches).retain(|_, deadline| *deadline > now);
+                state.mmr.failed_lobby_lookups.store(failed_fetches.clone());
+                state.request_ui_repaint();
+            }
 
             // Clean up expired entries in mmr_cache
             mmr_cache.retain(|_, entry| entry.fetched_at.elapsed() < MMR_CACHE_TTL);
@@ -959,10 +963,9 @@ pub fn start_mmr_fetch_task(state: Arc<AppState>) {
                             },
                         );
                         apply_player_mmr(&state, &player_key, snapshot, false);
-                        fetching_players.remove(&cache_key);
                     }
                     Err(e) => {
-                        match e {
+                        let backoff = match e {
                             MmrError::HttpStatus(404) => {
                                 // Cache a missing profile so the lobby does not repeatedly query it.
                                 // Cache an empty MMR snapshot so we don't query this player again.
@@ -982,7 +985,7 @@ pub fn start_mmr_fetch_task(state: Arc<AppState>) {
                                     },
                                 );
                                 apply_player_mmr(&state, &player_key, snapshot, false);
-                                fetching_players.remove(&cache_key);
+                                None
                             }
                             MmrError::HttpStatus(429) => {
                                 append_tracker_log(
@@ -995,12 +998,7 @@ pub fn start_mmr_fetch_task(state: Arc<AppState>) {
                                 log::warn!(
                                     "MMR fetching rate limited: 429. Cooling down for 60 seconds."
                                 );
-                                cooldown_until = Some(Instant::now() + Duration::from_secs(60));
-                                failed_fetches.insert(
-                                    cache_key.clone(),
-                                    Instant::now() + Duration::from_secs(300),
-                                );
-                                fetching_players.remove(&cache_key);
+                                Some((60, 300))
                             }
                             MmrError::HttpStatus(403) => {
                                 append_tracker_log(
@@ -1013,12 +1011,7 @@ pub fn start_mmr_fetch_task(state: Arc<AppState>) {
                                 log::warn!(
                                     "MMR fetching blocked: 403. Cooling down for 60 seconds."
                                 );
-                                cooldown_until = Some(Instant::now() + Duration::from_secs(60));
-                                failed_fetches.insert(
-                                    cache_key.clone(),
-                                    Instant::now() + Duration::from_secs(300),
-                                );
-                                fetching_players.remove(&cache_key);
+                                Some((60, 300))
                             }
                             MmrError::ProviderResponse(ref message)
                                 if provider_access_denied(message) =>
@@ -1033,12 +1026,7 @@ pub fn start_mmr_fetch_task(state: Arc<AppState>) {
                                 log::warn!(
                                     "MMR provider's upstream PsyNet access was denied. Cooling down for 5 minutes."
                                 );
-                                cooldown_until = Some(Instant::now() + Duration::from_secs(300));
-                                failed_fetches.insert(
-                                    cache_key.clone(),
-                                    Instant::now() + Duration::from_secs(300),
-                                );
-                                fetching_players.remove(&cache_key);
+                                Some((300, 300))
                             }
                             other => {
                                 let err_str = other.to_string();
@@ -1049,17 +1037,20 @@ pub fn start_mmr_fetch_task(state: Arc<AppState>) {
                                         name, tracker_player.platform, err_str
                                     ),
                                 );
-                                // For other errors (like timeouts), back off for 5 seconds globally.
-                                cooldown_until = Some(Instant::now() + Duration::from_secs(5));
-                                failed_fetches.insert(
-                                    cache_key.clone(),
-                                    Instant::now() + Duration::from_secs(120),
-                                );
-                                fetching_players.remove(&cache_key);
+                                Some((5, 120))
                             }
+                        };
+                        if let Some((global_delay, player_delay)) = backoff {
+                            let now = Instant::now();
+                            cooldown_until = Some(now + Duration::from_secs(global_delay));
+                            Arc::make_mut(&mut failed_fetches)
+                                .insert(cache_key.clone(), now + Duration::from_secs(player_delay));
+                            state.mmr.failed_lobby_lookups.store(failed_fetches.clone());
+                            state.request_ui_repaint();
                         }
                     }
                 }
+                fetching_players.remove(&cache_key);
             }
         }
     });
@@ -1080,14 +1071,8 @@ fn tracker_player_from_info(info: &PlayerInfo) -> Option<(String, TrackerPlayer)
         .filter(|id| !id.trim().is_empty())
         .map(|id| id.to_string())
         .unwrap_or_else(|| info.name.clone());
-    let cache_key = if info.primary_id.trim().is_empty() {
-        format!("{}|{}", platform_lower, info.name.to_lowercase())
-    } else {
-        info.primary_id.to_lowercase()
-    };
-
     Some((
-        cache_key,
+        lobby_mmr_cache_key(info),
         TrackerPlayer {
             platform: info.platform.clone(),
             player_name: info.name.clone(),
@@ -1095,6 +1080,27 @@ fn tracker_player_from_info(info: &PlayerInfo) -> Option<(String, TrackerPlayer)
             primary_id: info.primary_id.clone(),
         },
     ))
+}
+
+fn lobby_mmr_cache_key(player: &PlayerInfo) -> String {
+    if player.primary_id.trim().is_empty() {
+        format!(
+            "{}|{}",
+            player.platform.to_lowercase(),
+            player.name.to_lowercase()
+        )
+    } else {
+        player.primary_id.to_lowercase()
+    }
+}
+
+pub(crate) fn lobby_rank_lookup_failed(
+    player: &PlayerInfo,
+    failed_fetches: &HashMap<String, Instant>,
+) -> bool {
+    !player.is_bot
+        && !failed_fetches.is_empty()
+        && failed_fetches.contains_key(&lobby_mmr_cache_key(player))
 }
 
 fn claim_local_mmr_refresh(state: &AppState, identity: &LocalPlayerIdentity) -> Option<u64> {

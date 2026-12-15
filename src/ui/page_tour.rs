@@ -142,6 +142,10 @@ async fn capture_readme_pages() {
             .collect(),
             ..Default::default()
         }));
+    state
+        .tournaments
+        .snapshot
+        .store(Arc::new(crate::tournaments::Snapshot::sample()));
     for (name, tab, subtab, click, engine) in [
         (
             "01-setup",
@@ -174,6 +178,13 @@ async fn capture_readme_pages() {
         (
             "05-dashboard",
             SettingsTab::Dashboard,
+            OverlaySubtab::Lobby,
+            None,
+            false,
+        ),
+        (
+            "05b-tournaments",
+            SettingsTab::Tournaments,
             OverlaySubtab::Lobby,
             None,
             false,
@@ -249,6 +260,12 @@ async fn capture_readme_pages() {
             false,
         ),
     ] {
+        if tab == SettingsTab::Replays {
+            // Only the compact library has expandable replay rows.
+            state.update_config(|config| {
+                config.compact_replay_library = name == "09b-replay-details"
+            });
+        }
         if tab == SettingsTab::Setup {
             let install_path = sample_install.to_str().unwrap().to_owned();
             state.update_config(|config| {

@@ -29,6 +29,7 @@ pub(super) struct ReplayPlayer {
 
 #[derive(Default, PartialEq)]
 pub(super) struct ReplayBoard {
+    pub blade_ball: bool,
     pub scores: [u32; 2],
     pub seconds: Option<u32>,
     pub overtime: bool,
@@ -71,6 +72,7 @@ struct DashboardPlayerRow {
     demos: u32,
     boost_available: bool,
     rank_label: String,
+    rank_lookup_failed: bool,
     mmr: Option<i32>,
     matches_played: Option<i32>,
     rank_note: Option<String>,
@@ -194,23 +196,29 @@ fn render_replay_dashboard(ui: &mut egui::Ui, feed: &ReplayFeed, config: &Config
             clock(feed.elapsed),
         );
         ui.separator();
-        ui.label(
-            egui::RichText::new(format!("Blue   {}", board.scores[0]))
-                .strong()
-                .size(24.)
-                .color(team_color(0)),
-        );
+        if board.blade_ball {
+            ui.strong("Blade Ball");
+        } else {
+            ui.label(
+                egui::RichText::new(format!("Blue   {}", board.scores[0]))
+                    .strong()
+                    .size(24.)
+                    .color(team_color(0)),
+            );
+        }
         stat_pill(
             ui,
             if board.overtime { "OT" } else { "CLOCK" },
             board.seconds.map_or_else(|| "--:--".into(), clock),
         );
-        ui.label(
-            egui::RichText::new(format!("{}   Orange", board.scores[1]))
-                .strong()
-                .size(24.)
-                .color(team_color(1)),
-        );
+        if !board.blade_ball {
+            ui.label(
+                egui::RichText::new(format!("{}   Orange", board.scores[1]))
+                    .strong()
+                    .size(24.)
+                    .color(team_color(1)),
+            );
+        }
         if ui
             .button(if config.dashboard_enabled {
                 "Return to live"
@@ -231,8 +239,14 @@ fn render_replay_dashboard(ui: &mut egui::Ui, feed: &ReplayFeed, config: &Config
     egui::ScrollArea::vertical()
         .id_salt("replay_scores")
         .show(ui, |ui| {
-            for side in [0u8, 1] {
-                let team: Vec<_> = board.players.iter().filter(|p| p.team == side).collect();
+            let columns = if board.blade_ball { 1 } else { 5 };
+            let sides: &[u8] = if board.blade_ball { &[0] } else { &[0, 1] };
+            for &side in sides {
+                let team: Vec<_> = board
+                    .players
+                    .iter()
+                    .filter(|p| board.blade_ball || p.team == side)
+                    .collect();
                 let frame = egui::Frame::default()
                     .fill(egui::Color32::from_rgb(17, 20, 27))
                     .stroke(egui::Stroke::new(1., team_color(side).gamma_multiply(0.45)))
@@ -240,10 +254,14 @@ fn render_replay_dashboard(ui: &mut egui::Ui, feed: &ReplayFeed, config: &Config
                     .inner_margin(egui::Margin::same(14));
                 fixed_width_frame(ui, frame, ui.available_width(), |ui, width| {
                     ui.label(
-                        egui::RichText::new(team_label(side))
-                            .strong()
-                            .size(18.)
-                            .color(team_color(side)),
+                        egui::RichText::new(if board.blade_ball {
+                            "Players"
+                        } else {
+                            team_label(side)
+                        })
+                        .strong()
+                        .size(18.)
+                        .color(team_color(side)),
                     );
                     if let Some(total) = damage_total(team.iter().map(|p| p.damage)) {
                         ui.label(format!("Damage  {total}"));
@@ -254,8 +272,9 @@ fn render_replay_dashboard(ui: &mut egui::Ui, feed: &ReplayFeed, config: &Config
                         0.
                     };
                     let stat_width = ((width - boost_space) * 0.12).clamp(52., 155.);
-                    let columns = if damage { 6. } else { 5. };
-                    let name_width = (width - columns * (stat_width + 14.) - boost_space).max(120.);
+                    let column_count = (columns + usize::from(damage)) as f32;
+                    let name_width =
+                        (width - column_count * (stat_width + 14.) - boost_space).max(120.);
                     egui::Grid::new(("replay_players", side))
                         .striped(true)
                         .spacing(egui::vec2(14., 8.))
@@ -263,6 +282,7 @@ fn render_replay_dashboard(ui: &mut egui::Ui, feed: &ReplayFeed, config: &Config
                             table_header(ui, "Player", name_width);
                             for label in ["Score", "Goals", "Assists", "Saves", "Shots"]
                                 .into_iter()
+                                .take(columns)
                                 .chain(damage.then_some("Damage"))
                             {
                                 ui.allocate_ui_with_layout(
@@ -300,7 +320,10 @@ fn render_replay_dashboard(ui: &mut egui::Ui, feed: &ReplayFeed, config: &Config
                                         .on_hover_text(p.name.as_ref());
                                     },
                                 );
-                                for value in [p.score, p.goals, p.assists, p.saves, p.shots] {
+                                for value in [p.score, p.goals, p.assists, p.saves, p.shots]
+                                    .into_iter()
+                                    .take(columns)
+                                {
                                     number_cell(ui, value, stat_width);
                                 }
                                 if damage {
@@ -322,7 +345,7 @@ fn render_replay_dashboard(ui: &mut egui::Ui, feed: &ReplayFeed, config: &Config
                         });
                 });
             }
-            if config.dashboard_show_team_comparison {
+            if config.dashboard_show_team_comparison && !board.blade_ball {
                 ui.label(egui::RichText::new("Team totals for players on the scoreboard").strong());
                 ui.columns(4, |columns| {
                     let mut totals = [[0u32; 4]; 2];
@@ -360,6 +383,7 @@ pub(crate) fn render_dashboard(ui: &mut egui::Ui, state: &Arc<AppState>, config:
     let local_identity = state.game.local_player_identity.load();
     let local_player_name = state.game.local_player_name.load();
     let local_mmr = state.mmr.local_mmr.load();
+    let failed_rank_lookups = state.mmr.failed_lobby_lookups.load();
     let history = state.history.player_summaries.load();
     let is_connected = state.flags.is_connected.load(Ordering::SeqCst);
     let snapshot_active =
@@ -393,6 +417,8 @@ pub(crate) fn render_dashboard(ui: &mut egui::Ui, state: &Arc<AppState>, config:
             local_identity: Some(&local_identity),
             local_player_name: Some(local_player_name.as_str()),
             local_mmr: local_mmr.current.as_ref(),
+            local_rank_lookup_failed: !local_mmr.error.is_empty(),
+            failed_rank_lookups: Some(&failed_rank_lookups),
             history_summaries: &history,
         },
     );
@@ -586,8 +612,16 @@ fn render_player_details(ui: &mut egui::Ui, row: &DashboardPlayerRow) {
 
 fn render_player_ranks(ui: &mut egui::Ui, row: &DashboardPlayerRow) {
     ui.strong("Ranks by mode");
+    if row.rank_lookup_failed {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            super::lobby_overlay::RANK_LOOKUP_FAILED,
+        );
+    }
     let Some(snapshot) = &row.rank_snapshot else {
-        ui.weak("Rank data is not available yet.");
+        if !row.rank_lookup_failed {
+            ui.weak("Rank data is not available yet.");
+        }
         return;
     };
     if let Some(season) = snapshot.current_season {
@@ -1813,6 +1847,10 @@ fn render_rank(ui: &mut egui::Ui, row: &DashboardPlayerRow) {
         );
         return;
     }
+    if row.rank_lookup_failed {
+        ui.colored_label(ui.visuals().warn_fg_color, row.rank_label.as_str());
+        return;
+    }
 
     let rating = rank_rating_label(&row.rank_label, row.mmr);
     ui.horizontal(|ui| {
@@ -1884,6 +1922,8 @@ fn render_empty_state(ui: &mut egui::Ui, state: &Arc<AppState>, config: &Config)
             local_identity: Some(&local_identity),
             local_player_name: Some(local_player_name.as_str()),
             local_mmr: None,
+            local_rank_lookup_failed: false,
+            failed_rank_lookups: None,
             history_summaries: &history,
         },
     );
@@ -2289,6 +2329,8 @@ struct DashboardRowsContext<'a> {
     local_identity: Option<&'a LocalPlayerIdentity>,
     local_player_name: Option<&'a str>,
     local_mmr: Option<&'a TrackerSnapshot>,
+    local_rank_lookup_failed: bool,
+    failed_rank_lookups: Option<&'a HashMap<String, std::time::Instant>>,
     history_summaries: &'a HashMap<String, PlayerHistorySummary>,
 }
 
@@ -2333,6 +2375,15 @@ fn build_dashboard_rows(
                 playlist_player_count,
                 context.config.show_peak_rank,
             );
+            let rank_lookup_failed = rank.is_none()
+                && context.config.show_lobby_ranks
+                && if is_local {
+                    context.local_rank_lookup_failed
+                } else {
+                    context
+                        .failed_rank_lookups
+                        .is_some_and(|failed| crate::mmr::lobby_rank_lookup_failed(player, failed))
+                };
             let (rank_label, mmr, matches_played, rank_note) = if let Some(rank) = rank {
                 (
                     clean_rank_label(rank.tier_name),
@@ -2347,7 +2398,12 @@ fn build_dashboard_rows(
                     }),
                 )
             } else {
-                ("Unranked".to_string(), None, None, None)
+                let label = if rank_lookup_failed {
+                    super::lobby_overlay::RANK_LOOKUP_FAILED
+                } else {
+                    "No rank data"
+                };
+                (label.to_string(), None, None, None)
             };
             let rank_snapshot = mmr_snapshot.cloned();
             DashboardPlayerRow {
@@ -2391,6 +2447,7 @@ fn build_dashboard_rows(
                 boost_available: player.boost_known
                     && (context.is_replay || inferred_local_team == Some(player.team)),
                 rank_label,
+                rank_lookup_failed,
                 mmr,
                 matches_played,
                 rank_note,
@@ -2556,6 +2613,7 @@ mod tests {
             playing: false,
             board: Arc::new(ReplayBoard {
                 players,
+                blade_ball: false,
                 scores: [2, 1],
                 seconds: Some(136),
                 overtime: false,
@@ -2992,6 +3050,8 @@ mod tests {
             local_identity: None,
             local_player_name: None,
             local_mmr,
+            local_rank_lookup_failed: false,
+            failed_rank_lookups: None,
             history_summaries,
         }
     }
@@ -3211,6 +3271,49 @@ mod tests {
                 .unwrap()
                 .boost_available
         );
+    }
+
+    #[test]
+    fn dashboard_rows_distinguish_failed_lookups_from_unranked_players() {
+        let config = Config {
+            show_lobby_ranks: true,
+            ..Config::default()
+        };
+        let local = player("Local", 0, 0, true);
+        let mut failed = player("Failed", 1, 0, false);
+        failed.primary_id = "Steam|123|0".into();
+        let mut unranked = player("Unranked", 1, 0, false);
+        unranked.primary_id = "Steam|456|0".into();
+        unranked.mmr = Some(TrackerSnapshot {
+            playlists: HashMap::from([(
+                11,
+                TrackerPlaylistSnapshot {
+                    name: "Ranked Doubles".into(),
+                    rating: 944,
+                    tier_name: "Unranked".into(),
+                    matches: None,
+                },
+            )]),
+            ..Default::default()
+        });
+        let failed_lookups = HashMap::from([("steam|123|0".into(), std::time::Instant::now())]);
+        let history = HashMap::new();
+        let rows = build_dashboard_rows(
+            [local, failed, unranked, player("Pending", 1, 0, false)],
+            DashboardRowsContext {
+                local_rank_lookup_failed: true,
+                failed_rank_lookups: Some(&failed_lookups),
+                ..rows_context(&config, SessionMode::Twos, Some(0), false, None, &history)
+            },
+        );
+        let row = |name| rows.iter().find(|row| row.name == name).unwrap();
+        for name in ["Local", "Failed"] {
+            assert_eq!(row(name).rank_label, "Rank lookup failed");
+            assert_eq!(row(name).mmr, None);
+        }
+        assert_eq!(row("Unranked").rank_label, "Unranked");
+        assert_eq!(row("Unranked").mmr, Some(944));
+        assert_eq!(row("Pending").rank_label, "No rank data");
     }
 
     #[test]

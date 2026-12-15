@@ -2,6 +2,8 @@
 mod cars;
 mod clip;
 mod field;
+mod panel;
+pub(super) use field::vent_preview;
 
 use crate::ui::dashboard::ReplayFeed;
 use clip::Clip;
@@ -18,6 +20,7 @@ struct Viewer {
     result: Arc<OnceLock<Result<Clip, String>>>,
     controls: Controls,
     on_dashboard: bool,
+    detached: bool,
     visible_pass: Option<u64>,
 }
 
@@ -33,6 +36,7 @@ struct Controls {
     time: f32,
     playing: bool,
     speed: f32,
+    stats: bool,
     names: bool,
     guides: bool,
     trail: bool,
@@ -50,6 +54,7 @@ impl Default for Controls {
             time: 0.,
             playing: true,
             speed: 1.,
+            stats: true,
             names: true,
             guides: false,
             trail: true,
@@ -78,10 +83,20 @@ fn cached(ctx: &egui::Context, folder: &str, filename: &str) -> Option<Preview> 
         .filter(|p| p.path == Path::new(folder).join(filename))
 }
 
+pub(super) fn watch_button() -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new("▶  Watch replay")
+            .strong()
+            .color(panel::BACKGROUND),
+    )
+    .fill(panel::ACCENT)
+    .corner_radius(8)
+    .min_size(egui::vec2(118., 30.))
+}
+
 pub(super) fn preview(ui: &mut egui::Ui, folder: &str, filename: &str) {
     let Some(preview) = cached(ui.ctx(), folder, filename) else {
-        if ui
-            .button("Preview play")
+        if panel::button(ui, "Preview play", false)
             .on_hover_text("Load a frame from the local recording")
             .clicked()
         {
@@ -197,12 +212,13 @@ pub(super) fn open(
     ctx.data_mut(|d| {
         d.remove::<Preview>(preview_id());
         d.insert_temp(
-            egui::Id::new("local_replay_viewer"),
+            viewer_id(),
             Viewer {
                 title: title.to_owned(),
                 result,
                 controls: Controls::default(),
                 on_dashboard,
+                detached: false,
                 visible_pass: None,
             },
         );
@@ -243,7 +259,8 @@ fn decode(
                 .unwrap_or_else(|_| Err("Could not decode replay.".into()));
             let _ = target.set(decoded);
             BUSY.store(false, Ordering::Release);
-            notify.request_repaint();
+            notify.request_repaint_of(egui::ViewportId::ROOT);
+            notify.request_repaint_of(window_id());
         })
         .is_err()
     {
@@ -252,29 +269,149 @@ fn decode(
     }
 }
 
+fn viewer_id() -> egui::Id {
+    egui::Id::new("local_replay_viewer")
+}
+
+fn window_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("replay_window")
+}
+
 pub(super) fn show(ui: &mut egui::Ui) -> bool {
-    let id = egui::Id::new("local_replay_viewer");
-    let Some(mut viewer) = ui.data(|d| d.get_temp::<Viewer>(id)) else {
+    let Some(mut viewer) = ui.data(|d| d.get_temp::<Viewer>(viewer_id())) else {
         return false;
     };
-    let (close, changed) = ui
-        .horizontal(|ui| {
-            let close = ui.button("Back to library").clicked();
-            let changed = matches!(viewer.result.get(), Some(Ok(_)))
-                && ui
-                    .checkbox(&mut viewer.on_dashboard, "Show on dashboard")
-                    .on_hover_text(
-                        "Follow playback on the dashboard without changing live session stats.",
-                    )
-                    .changed();
-            ui.add(egui::Label::new(egui::RichText::new(&viewer.title).strong()).truncate());
-            (close, changed)
-        })
-        .inner;
-    if close {
-        ui.data_mut(|d| d.remove::<Viewer>(id));
+    if viewer.detached {
+        ui.horizontal(|ui| {
+            if panel::button(ui, "Dock replay", false).clicked() {
+                viewer.detached = false;
+                ui.data_mut(|d| d.insert_temp(viewer_id(), viewer.clone()));
+                ui.ctx().request_repaint();
+            }
+            if panel::button(ui, "Show window", false).clicked() {
+                ui.ctx()
+                    .send_viewport_cmd_to(window_id(), egui::ViewportCommand::Focus);
+            }
+            ui.add(egui::Label::new(&viewer.title).truncate());
+        });
         return false;
     }
+    render_viewer(ui, viewer)
+}
+
+// Register from the root even while another settings tab is active. Only the
+// viewport currently hosting playback advances the shared viewer.
+pub(in crate::ui) fn show_window(ctx: &egui::Context) {
+    if !ctx.data(|d| {
+        d.get_temp::<Viewer>(viewer_id())
+            .is_some_and(|v| v.detached)
+    }) {
+        return;
+    }
+    let builder = egui::ViewportBuilder::default()
+        .with_title("Replay viewer")
+        .with_inner_size([1120., 760.])
+        .with_min_inner_size([580., 480.])
+        .with_resizable(true)
+        .with_decorations(true)
+        .with_transparent(false)
+        .with_mouse_passthrough(false);
+    ctx.show_viewport_deferred(window_id(), builder, |root, class| {
+        let ctx = root.ctx().clone();
+        let Some(mut viewer) = ctx
+            .data(|d| d.get_temp::<Viewer>(viewer_id()))
+            .filter(|v| v.detached)
+        else {
+            return;
+        };
+        if class != egui::ViewportClass::EmbeddedWindow
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            viewer.detached = false;
+            ctx.data_mut(|d| d.insert_temp(viewer_id(), viewer));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return;
+        }
+        let content = |ui: &mut egui::Ui| {
+            crate::ui::common::settings_style(ui);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    render_viewer(ui, viewer);
+                });
+        };
+        if class == egui::ViewportClass::EmbeddedWindow {
+            content(root);
+        } else {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(panel::BACKGROUND).inner_margin(14))
+                .show(root, content);
+        }
+    });
+}
+
+fn render_viewer(ui: &mut egui::Ui, mut viewer: Viewer) -> bool {
+    let detached = viewer.detached;
+    let dashboard = viewer.on_dashboard;
+    let close = ui
+        .horizontal_wrapped(|ui| {
+            let close = panel::button(
+                ui,
+                if detached {
+                    "Close replay"
+                } else {
+                    "‹ Library"
+                },
+                false,
+            )
+            .clicked();
+            if panel::button(ui, if detached { "Dock" } else { "Pop out" }, false)
+                .on_hover_text(if detached {
+                    "Return to the replay library"
+                } else {
+                    "Open a separate resizable window"
+                })
+                .clicked()
+            {
+                viewer.detached = !detached;
+            }
+            if detached && ui.ctx().viewport_id() == window_id() {
+                let fullscreen = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                if panel::button(
+                    ui,
+                    if fullscreen {
+                        "Exit full screen"
+                    } else {
+                        "Full screen"
+                    },
+                    fullscreen,
+                )
+                .clicked()
+                    || (fullscreen && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+                {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                }
+            }
+            if matches!(viewer.result.get(), Some(Ok(_)))
+                && panel::button(ui, "Dashboard", viewer.on_dashboard)
+                    .on_hover_text("Show recorded stats on the separate dashboard")
+                    .clicked()
+            {
+                viewer.on_dashboard = !viewer.on_dashboard;
+            }
+            ui.add(egui::Label::new(egui::RichText::new(&viewer.title).strong()).truncate());
+            close
+        })
+        .inner;
+    let ctx = ui.ctx().clone();
+    if close {
+        ctx.data_mut(|d| d.remove::<Viewer>(viewer_id()));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        return false;
+    }
+    let mut notify = detached != viewer.detached || dashboard != viewer.on_dashboard;
     match viewer.result.get() {
         None => {
             ui.horizontal(|ui| {
@@ -286,30 +423,35 @@ pub(super) fn show(ui: &mut egui::Ui) -> bool {
             ui.colored_label(egui::Color32::LIGHT_RED, message);
         }
         Some(Ok(clip)) => {
-            viewer.visible_pass = Some(ui.ctx().cumulative_pass_nr());
+            viewer.visible_pass = (!detached).then(|| ctx.cumulative_pass_nr());
             let before = viewer.controls.time;
             let was_playing = viewer.controls.playing;
-            viewer.controls.draw(ui, clip);
-            if changed
-                || (viewer.on_dashboard
-                    && (was_playing != viewer.controls.playing
-                        || (!viewer.controls.playing && before != viewer.controls.time)
-                        || (before * 10.) as u32 != (viewer.controls.time * 10.) as u32))
-            {
-                ui.ctx()
-                    .request_repaint_of(crate::ui_repaint::dashboard_viewport_id());
+            if detached == viewer.detached {
+                viewer.controls.draw(ui, clip);
+                if !viewer.controls.playing && before != viewer.controls.time {
+                    ctx.request_repaint();
+                }
             }
+            notify |= viewer.on_dashboard
+                && (was_playing != viewer.controls.playing
+                    || (!viewer.controls.playing && before != viewer.controls.time)
+                    || (before * 10.) as u32 != (viewer.controls.time * 10.) as u32);
         }
     }
-    ui.data_mut(|d| d.insert_temp(id, viewer));
+    if notify {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        ctx.request_repaint_of(crate::ui_repaint::dashboard_viewport_id());
+    }
+    ctx.data_mut(|d| d.insert_temp(viewer_id(), viewer));
     true
 }
 
-// Only a viewer drawn in this root pass can take over the dashboard.
-// The deferred viewport receives a small immutable snapshot, never the clip.
+// Docked viewers must be visible in this root pass. Detached viewers have their own pass.
 pub(in crate::ui) fn dashboard_feed(ctx: &egui::Context) -> Option<ReplayFeed> {
-    let viewer = ctx.data(|d| d.get_temp::<Viewer>(egui::Id::new("local_replay_viewer")))?;
-    if !viewer.on_dashboard || viewer.visible_pass != Some(ctx.cumulative_pass_nr()) {
+    let viewer = ctx.data(|d| d.get_temp::<Viewer>(viewer_id()))?;
+    if !viewer.on_dashboard
+        || (!viewer.detached && viewer.visible_pass != Some(ctx.cumulative_pass_nr()))
+    {
         return None;
     }
     let clip = viewer.result.get()?.as_ref().ok()?;
@@ -321,7 +463,7 @@ pub(in crate::ui) fn dashboard_feed(ctx: &egui::Context) -> Option<ReplayFeed> {
 }
 
 pub(in crate::ui) fn stop_dashboard(ctx: &egui::Context) {
-    let id = egui::Id::new("local_replay_viewer");
+    let id = viewer_id();
     ctx.data_mut(|d| {
         if let Some(mut viewer) = d.get_temp::<Viewer>(id) {
             viewer.on_dashboard = false;
@@ -329,6 +471,7 @@ pub(in crate::ui) fn stop_dashboard(ctx: &egui::Context) {
         }
     });
     ctx.request_repaint_of(egui::ViewportId::ROOT);
+    ctx.request_repaint_of(window_id());
 }
 
 fn clock(seconds: f32) -> String {
@@ -419,137 +562,6 @@ impl Controls {
             }
         }
     }
-
-    fn draw(&mut self, ui: &mut egui::Ui, clip: &Clip) {
-        let end = clip.duration();
-        self.advance(ui.input(|i| i.unstable_dt).min(0.1), end);
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.orbit, false, "Top down");
-            ui.selectable_value(&mut self.orbit, true, "3D orbit");
-            ui.separator();
-            ui.label("Follow");
-            let label = match self.focus {
-                Focus::Field => "Full field",
-                Focus::Ball => "Ball",
-                Focus::Player(id) => clip
-                    .players
-                    .iter()
-                    .find(|(n, _)| *n == id)
-                    .map_or("Player", |(_, name)| name.as_str()),
-            };
-            egui::ComboBox::from_id_salt("follow_target")
-                .width(144.)
-                .truncate()
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.focus, Focus::Field, "Full field");
-                    ui.selectable_value(&mut self.focus, Focus::Ball, "Ball");
-                    for (id, name) in &clip.players {
-                        ui.selectable_value(&mut self.focus, Focus::Player(*id), name);
-                    }
-                });
-            if matches!(self.focus, Focus::Player(_)) {
-                ui.checkbox(&mut self.include_ball, "Keep ball in view");
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.names, "Names");
-            ui.checkbox(&mut self.trail, "Ball trail");
-            if self.orbit {
-                ui.spacing_mut().slider_width = 100.;
-                ui.checkbox(&mut self.guides, "Height guides")
-                    .on_hover_text("Draw a line from airborne cars and the ball to the ground");
-                if ui.button("Reset camera").clicked() {
-                    let defaults = Self::default();
-                    self.yaw = defaults.yaw;
-                    self.pitch = defaults.pitch;
-                    self.zoom = 1.;
-                    self.focus = Focus::Field;
-                }
-                ui.add(
-                    egui::Slider::new(&mut self.zoom, 0.7..=2.5)
-                        .text("Zoom")
-                        .show_value(false),
-                );
-            }
-        });
-        let width = ui.available_width();
-        let height = (width * 0.61)
-            .clamp(160., 440.)
-            .min((ui.clip_rect().height() - 205.).max(160.));
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(width, height),
-            if self.orbit {
-                egui::Sense::drag()
-            } else {
-                egui::Sense::hover()
-            },
-        );
-        if self.orbit {
-            let delta = response.drag_delta();
-            self.yaw += delta.x * 0.008;
-            self.pitch = (self.pitch + delta.y * 0.008).clamp(0.15, 1.48);
-        }
-        field::paint(&ui.painter_at(rect), rect, self, clip);
-        self.timeline(ui, clip);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(if self.playing {
-                    "Pause"
-                } else if self.time >= end {
-                    "Restart"
-                } else {
-                    "Play"
-                })
-                .clicked()
-            {
-                if self.time >= end {
-                    self.time = 0.;
-                }
-                self.playing = !self.playing;
-            }
-            if ui.button("-5 s").clicked() {
-                self.time = (self.time - 5.).max(0.);
-            }
-            if ui.button("+5 s").clicked() {
-                self.time = (self.time + 5.).min(end);
-            }
-            ui.separator();
-            for (forward, label, hint) in [
-                (false, "-1f", "Previous recorded frame"),
-                (true, "+1f", "Next recorded frame"),
-            ] {
-                if ui.button(label).on_hover_text(hint).clicked() {
-                    self.playing = false;
-                    self.time = clip.step(self.time, forward);
-                }
-            }
-            ui.separator();
-            for speed in [0.25, 0.5, 1., 1.5, 2.] {
-                ui.selectable_value(&mut self.speed, speed, format!("{speed}x"));
-            }
-        });
-        damage_panel(ui, &clip.board_at(self.time), "Damage");
-        if !clip.goals.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak("Goals");
-                for goal in &clip.goals {
-                    if ui
-                        .small_button(egui::RichText::new(goal.label()).color(goal.color()))
-                        .on_hover_text("Watch from five seconds before the goal")
-                        .clicked()
-                    {
-                        self.time = (goal.time - 5.).max(0.);
-                        self.playing = true;
-                    }
-                }
-            });
-        }
-        if self.playing {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(16));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -570,7 +582,7 @@ mod tests {
             team: None,
         };
         let clip = Clip {
-            hoops: false,
+            court: clip::Court::Soccer,
             goals: vec![],
             players: vec![],
             frames: vec![
@@ -620,7 +632,7 @@ mod tests {
         use crate::ui::dashboard::ReplayBoard;
         let ctx = egui::Context::default();
         let clip = Clip {
-            hoops: false,
+            court: clip::Court::Soccer,
             frames: vec![
                 Sample {
                     time: 0.,
@@ -650,9 +662,10 @@ mod tests {
                 ..Default::default()
             },
             on_dashboard: true,
+            detached: false,
             visible_pass: None,
         };
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("local_replay_viewer"), viewer));
+        ctx.data_mut(|d| d.insert_temp(viewer_id(), viewer));
         let _frame = crate::ui::review_renderer::run_ui(&ctx, Default::default(), |ui| {
             assert!(show(ui));
             let feed = dashboard_feed(&ctx).unwrap();
@@ -668,14 +681,156 @@ mod tests {
     }
 
     #[test]
+    fn viewer_detaches_and_redocks_without_resetting_playback() {
+        use crate::ui::review_renderer::run_ui;
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let board = Arc::new(crate::ui::dashboard::ReplayBoard {
+            scores: [2, 1],
+            seconds: Some(162),
+            players: vec![crate::ui::dashboard::ReplayPlayer {
+                name: "Pilot".into(),
+                damage: Some(45),
+                score: 910,
+                boost: Some(71),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let clip = Clip {
+            court: clip::Court::Soccer,
+            frames: [0., 120.]
+                .map(|time| Sample {
+                    time,
+                    board: board.clone(),
+                    bodies: vec![],
+                })
+                .into(),
+            goals: vec![],
+            players: vec![],
+        };
+        let viewer = Viewer {
+            title: "Test replay".into(),
+            result: Arc::new(OnceLock::from(Ok(clip))),
+            controls: Controls {
+                time: 78.,
+                orbit: true,
+                playing: false,
+                zoom: 1.6,
+                speed: 0.5,
+                ..Default::default()
+            },
+            detached: false,
+            on_dashboard: true,
+            visible_pass: None,
+        };
+        ctx.data_mut(|data| data.insert_temp(viewer_id(), viewer));
+        let root_frame = |events| {
+            run_ui(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(760., 680.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        show(ui);
+                    });
+                    show_window(&ctx);
+                },
+            )
+        };
+        let frame = root_frame(vec![]);
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Pop out" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let click = |pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        root_frame(click(true));
+        let opened = root_frame(click(false));
+        let render = opened.viewport_output[&window_id()]
+            .viewport_ui_cb
+            .as_ref()
+            .unwrap();
+        let child_frame = |closing| {
+            let mut input = egui::RawInput {
+                viewport_id: window_id(),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(580., 480.),
+                )),
+                ..Default::default()
+            };
+            let child = input.viewports.entry(window_id()).or_default();
+            child.parent = Some(egui::ViewportId::ROOT);
+            if closing {
+                child.events.push(egui::ViewportEvent::Close);
+            }
+            run_ui(&ctx, input, |root| render(root))
+        };
+        let detached = child_frame(false);
+        for label in ["Dock", "45 DMG", "71%", "910 pts", "Full screen"] {
+            assert!(
+                detached
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label)),
+                "missing {label}"
+            );
+        }
+        assert!(Arc::ptr_eq(&dashboard_feed(&ctx).unwrap().board, &board));
+        child_frame(true);
+        let redocked = root_frame(vec![]);
+        assert!(!redocked.viewport_output.contains_key(&window_id()));
+        let viewer = ctx
+            .data(|data| data.get_temp::<Viewer>(viewer_id()))
+            .unwrap();
+        assert!(viewer.on_dashboard && !viewer.detached && !viewer.controls.playing);
+        assert!(viewer.controls.orbit);
+        assert_eq!(
+            (
+                viewer.controls.time,
+                viewer.controls.zoom,
+                viewer.controls.speed
+            ),
+            (78., 1.6, 0.5)
+        );
+    }
+
+    #[test]
     fn viewer_renders_both_cameras() {
-        render_cameras(false);
+        render_cameras(clip::Court::Soccer);
     }
     #[test]
     fn viewer_renders_hoops_in_both_cameras() {
-        render_cameras(true);
+        render_cameras(clip::Court::Hoops);
     }
-    fn render_cameras(hoops: bool) {
+    #[test]
+    fn viewer_renders_vent_in_both_cameras() {
+        render_cameras(clip::Court::Vent);
+    }
+    fn render_cameras(court: clip::Court) {
+        let hoops = court == clip::Court::Hoops;
         let ctx = egui::Context::default();
         let mut renderer = crate::ui::review_renderer::ReviewRenderer::default();
         let mut bodies = vec![];
@@ -705,22 +860,44 @@ mod tests {
                 team: Some((i / 2) as u8),
             });
         }
+        let blade_ball = court == clip::Court::Vent;
+        let board = Arc::new(crate::ui::dashboard::ReplayBoard {
+            blade_ball,
+            scores: [1, 0],
+            seconds: Some(202),
+            players: bodies[..4]
+                .iter()
+                .enumerate()
+                .map(|(i, b)| crate::ui::dashboard::ReplayPlayer {
+                    name: b.name.clone(),
+                    team: if blade_ball { 0 } else { (i / 2) as u8 },
+                    score: [421, 212, 147, 92][i],
+                    goals: u32::from(i == 0),
+                    shots: 2,
+                    saves: 1,
+                    boost: [Some(78), Some(35), Some(63), None][i],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
         let clip = Clip {
-            hoops,
+            court,
             frames: vec![
                 Sample {
-                    board: Default::default(),
+                    board: board.clone(),
                     time: 0.,
                     bodies: bodies.clone(),
                 },
                 Sample {
                     time: 320.,
                     bodies,
-                    board: Default::default(),
+                    board,
                 },
             ],
             goals: [(42., 0, "Nova"), (172., 1, "Aspen"), (245., 0, "Flint")]
                 .into_iter()
+                .filter(|_| !blade_ball)
                 .map(|(time, team, name)| clip::Goal {
                     time,
                     team: Some(team),
@@ -735,7 +912,11 @@ mod tests {
             (true, Focus::Player(2)),
             (false, Focus::Ball),
         ] {
-            let size = [800., 650.];
+            let size = match focus {
+                Focus::Player(_) => [1120., 760.],
+                Focus::Ball => [580., 560.],
+                _ => [800., 650.],
+            };
             let mut controls = Controls {
                 orbit,
                 focus,
@@ -753,11 +934,23 @@ mod tests {
                     egui::CentralPanel::default().show(root, |ui| {
                         crate::ui::common::settings_style(ui);
                         controls.draw(ui, &clip);
-                        assert!(ui.min_rect().width() <= size[0]);
+                        assert!(
+                            ui.min_rect().width() <= size[0],
+                            "viewer width {} for {size:?}",
+                            ui.min_rect().width()
+                        );
                     });
                 },
             );
             let path = std::env::var_os("RL_VIEWER_PREVIEW").map(|dir| {
+                if court == clip::Court::Vent {
+                    return Path::new(&dir).join(match focus {
+                        Focus::Player(_) => "vent-player.png",
+                        Focus::Ball => "vent-ball.png",
+                        Focus::Field if orbit => "vent-orbit.png",
+                        Focus::Field => "vent-top.png",
+                    });
+                }
                 Path::new(&dir).join(match (hoops, orbit) {
                     (false, _) if matches!(focus, Focus::Player(_)) => "player.png",
                     (false, _) if focus == Focus::Ball => "ball.png",

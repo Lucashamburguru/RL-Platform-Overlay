@@ -121,6 +121,9 @@ pub(super) fn image(index: usize) -> egui::Image<'static> {
 
 pub(super) fn info(value: &str) -> (String, Option<usize>) {
     let value = value.trim();
+    if super::super::is_vent(value) {
+        return ("Vent".to_owned(), None);
+    }
     let lower = value.to_ascii_lowercase();
     let key = match lower.as_str() {
         "hoops_dunkhouse" | "hoops_dunkhouse_p" => "hoopsstadium_p",
@@ -142,7 +145,6 @@ pub(super) fn info(value: &str) -> (String, Option<usize>) {
         "paname_dusk_p" => "Parc de Paris",
         "uf_night_p" => "Futura Garden (Night)",
         "labs_4v4_arena15_eurostadium_night_p" => "Mannfield (Quads)",
-        "labs_octagon_vent_p" => "Vent",
         _ => value,
     };
     let base = title.split_once(" (").and_then(|(name, _)| {

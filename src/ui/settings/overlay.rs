@@ -260,7 +260,6 @@ pub(crate) fn render_overlay_settings_tab(
         let session = state.game.session.load();
         let local_identity = state.game.local_player_identity.load();
         let local_player_name = state.game.local_player_name.load();
-        let local_mmr = state.mmr.local_mmr.load();
         draw_lobby_panel(
             ui,
             &preview,
@@ -268,7 +267,7 @@ pub(crate) fn render_overlay_settings_tab(
             true,
             Some(&local_identity),
             Some(local_player_name.as_str()),
-            local_mmr.current.as_ref(),
+            &state.mmr,
             session.active_mode,
             None,
             Some(

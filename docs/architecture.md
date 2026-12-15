@@ -64,9 +64,13 @@ or destination stops the batch. Retry state is local to the running app.
 
 The viewer decodes replay data on its background thread. Each frame references
 an immutable scoreboard built from recorded team, player and boost updates.
-Unchanged frames share the same scoreboard. The root UI passes the latest frame
-at or before the playback time to the dashboard only while the viewer is visible
-and the user has selected **Show on dashboard**. This leaves the live dashboard
+Unchanged frames share the same scoreboard. The library and the optional
+deferred replay viewport share one viewer in egui context data. Only its
+current host advances playback. The root registers the detached window
+independently of the active settings tab. Closing the window docks the viewer
+and preserves the camera and playhead. The integrated roster and optional
+**Dashboard** use the latest recorded frame at or before the playback time.
+A docked viewer stops supplying the dashboard when its library page is hidden. This leaves the live dashboard
 snapshot, Stats API parser, account selection, session counters and history untouched.
 
 ## Live telemetry pipeline
@@ -199,6 +203,43 @@ src/ui/layout.rs              interactive HUD arrangement
 src/ui/debug.rs               debug-only inspection UI
 ```
 
+## Linux Wayland layer-shell HUD
+
+On Linux, [`src/ui/wayland_overlay.rs`](../src/ui/wayland_overlay.rs) attempts
+`zwlr_layer_shell_v1` when `WAYLAND_DISPLAY` is set, unless
+`RL_OVERLAY_WAYLAND_LAYER_SHELL=0`. It uses a separate Wayland connection and EGL
+context on a dedicated thread, reusing the existing lobby, session, boost, and
+encounter-notice renderers with its own egui context. No game surface is read.
+The worker reads the existing state snapshots and atomic flags; it does not
+replace the primary eframe repaint binding or own settings state.
+
+The surface uses `Layer::Overlay`, all four output anchors, exclusive zone `-1`,
+keyboard interactivity `None`, and an empty pointer input region. The compositor
+chooses the output unless `RL_OVERLAY_WAYLAND_OUTPUT` names an available connector.
+Compositor configure events determine logical size; integer surface scale determines
+buffer size. Drawing is limited to roughly 30 Hz and gated by compositor frame
+callbacks. Settings, layout mode, stop, and dashboard-only mode destroy the EGL
+resources and layer surface. Recreating the surface also creates a fresh egui
+context so its texture atlas is uploaded to the new painter.
+
+While this backend is available, eframe keeps an ordinary settings/launcher
+window. Arrange HUD uses the existing interactive fullscreen eframe surface.
+The primary app owns a stop/join handle for worker shutdown. Missing protocol,
+invalid output selection, compositor closure, or EGL errors log a reason and
+return the app to its ordinary window backend. That fallback does not establish
+Wayland fullscreen overlay support. Layer-shell does not implement global
+shortcuts; the existing input backend's limitations still apply.
+
+An opt-in live compositor test uses temporary AppState paths and no game install:
+
+```bash
+RL_OVERLAY_WAYLAND_SMOKE=1 cargo test --locked --lib live_layer_shell_smoke -- --ignored --nocapture
+```
+
+It checks EGL presentation and surface recreation across a settings transition.
+It does not establish visibility above Rocket League, pointer delivery to the
+game, fractional-scale quality, hotplug behavior, or Windows behavior.
+
 ## Windows transparency and borderless behavior
 
 Windows needs additional handling beyond `ViewportBuilder::with_transparent(true)`:
@@ -246,12 +287,23 @@ On non-Windows systems, the launched primary viewport uses the platform's fullsc
 
 The application data directory is `%APPDATA%/RL-Platform-Overlay` on Windows and `$XDG_CONFIG_HOME/rl-platform-overlay` or `~/.config/rl-platform-overlay` on other supported systems.
 
+### Tournament schedule
+
+A single Tokio worker in [tournaments.rs](../src/tournaments.rs) coalesces
+refresh requests and publishes immutable regional schedules through AppState.
+It uses the rank service installation credential for `GET /get-tournaments`
+with an optional `region` query and no player ID. Each tournament's StartTime
+takes priority over the parent schedule time so Second Chance entries stay
+separate. A response for a previous selection is discarded. Refresh errors
+preserve the last schedule for that region and pause HUD notices.
+The native and Wayland HUDs use the same time windows and never send game input.
+
 ### External network boundaries
 
 | Destination | Purpose | Trigger |
 | --- | --- | --- |
 | Rocket League loopback endpoint | Live match telemetry | Continuous reconnect while the app runs |
-| files.pengo.me/api/rl-mmr/v1 | Default rank/MMR service | Automatic installation registration on first lookup; authenticated lobby and local rank requests |
+| files.pengo.me/api/rl-mmr/v1 | Rank/MMR and tournament schedules | Installation registration on first lookup, authenticated ranks, schedule checks while Tournaments is open or reminders are enabled |
 | api.tracker.gg | Optional rank/MMR provider | Explicit `RL_OVERLAY_MMR_PROVIDER=tracker` override or live diagnostics |
 | Configured `RL_OVERLAY_MMR_API_URL` | Optional rank/MMR provider | Explicit endpoint override |
 | ballchasing.com | Replay upload, listing/sync, metadata, and download | User enables/configures the integration or starts an action |

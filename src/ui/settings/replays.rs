@@ -1004,7 +1004,7 @@ fn render_replay_cache(
                 && ui
                     .add_enabled(
                         path_valid && snapshot.folder == config.replays_folder,
-                        egui::Button::new("Watch replay"),
+                        super::replay_viewer::watch_button(),
                     )
                     .on_disabled_hover_text("Refresh your local replay folder first.")
                     .clicked()
@@ -1630,7 +1630,14 @@ fn score_parts(entry: Option<&crate::replay_metadata::ReplayMetadataEntry>) -> [
     .map(|v| v.map_or_else(|| "?".to_owned(), |n| n.to_string()))
 }
 
+fn blade_ball_entry(entry: &crate::replay_metadata::ReplayMetadataEntry) -> bool {
+    super::is_vent(&entry.map_name) && entry.team0_score.is_none() && entry.team1_score.is_none()
+}
+
 fn score_label(entry: &crate::replay_metadata::ReplayMetadataEntry) -> String {
+    if blade_ball_entry(entry) {
+        return "FFA".into();
+    }
     score_parts(Some(entry)).join("-")
 }
 

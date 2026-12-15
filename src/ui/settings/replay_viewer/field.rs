@@ -1,7 +1,7 @@
 //! Project recorded 3D coordinates into a schematic arena.
 use super::{
     Controls, Focus,
-    clip::{Body, Clip},
+    clip::{Body, Clip, Court},
 };
 use eframe::egui::{self, Color32 as Color, Painter, Pos2, Rect, Shape, Stroke, vec2};
 
@@ -56,10 +56,10 @@ pub(super) fn paint(p: &Painter, rect: Rect, controls: &Controls, clip: &Clip) {
         )
     };
     let mut bounds = Rect::NOTHING;
-    let (width, length) = if clip.hoops {
-        (COURT_X, COURT_Y)
-    } else {
-        (4100., 5700.)
+    let (width, length) = match clip.court {
+        Court::Hoops => (COURT_X, COURT_Y),
+        Court::Vent => (VENT_RADIUS, VENT_RADIUS),
+        Court::Soccer => (4100., 5700.),
     };
     for x in [-width, width] {
         for y in [-length, length] {
@@ -102,10 +102,10 @@ pub(super) fn paint(p: &Painter, rect: Rect, controls: &Controls, clip: &Clip) {
     let line = |a, b, color, width| {
         p.line_segment([at(a), at(b)], Stroke::new(width, color));
     };
-    if clip.hoops {
-        hoops_court(p, &at, orbit, scale);
-    } else {
-        soccer_field(p, &at);
+    match clip.court {
+        Court::Hoops => hoops_court(p, &at, orbit, scale),
+        Court::Vent => vent_court(p, &at),
+        Court::Soccer => soccer_field(p, &at),
     }
     for body in &bodies {
         let [x, y, z] = body.position;
@@ -317,12 +317,64 @@ fn viewer_rotating_cars_stay_within_marker_bounds() {
         })
         .collect();
     let clip = Clip {
-        hoops: false,
+        court: Court::Soccer,
         frames,
         goals: vec![],
         players: vec![],
     };
     check_motion(&clip, clip.frames.iter().map(|f| f.time));
+}
+
+// Approximate flat-to-center distance from the outer car positions in Vent recordings.
+const VENT_RADIUS: f32 = 5120.;
+
+pub(in crate::ui::settings) fn vent_preview(p: &Painter, rect: Rect) {
+    p.rect_filled(rect, 5., Color::from_rgb(11, 27, 43));
+    let scale = rect.height().min(rect.width()) * 0.43 / VENT_RADIUS;
+    let center = if rect.width() > 230. {
+        rect.left_center() + vec2(rect.width() * 0.21, 0.)
+    } else {
+        rect.center()
+    };
+    vent_court(p, &|[x, y, _]| center + vec2(x, y) * scale);
+}
+
+fn vent_court(p: &Painter, at: &impl Fn([f32; 3]) -> Pos2) {
+    let rim = Color::from_rgb(85, 219, 214);
+    let ring = |radius: f32| {
+        let d = radius * (std::f32::consts::SQRT_2 - 1.);
+        [
+            [radius, d],
+            [d, radius],
+            [-d, radius],
+            [-radius, d],
+            [-radius, -d],
+            [-d, -radius],
+            [d, -radius],
+            [radius, -d],
+        ]
+        .map(|[x, y]| at([x, y, 0.]))
+    };
+    p.add(Shape::convex_polygon(
+        ring(VENT_RADIUS).to_vec(),
+        Color::from_rgb(27, 57, 73),
+        Stroke::new(2., rim),
+    ));
+    let inner = ring(1200.);
+    for (a, b) in inner.into_iter().zip(ring(VENT_RADIUS)) {
+        p.line_segment([a, b], Stroke::new(1., Color::from_rgb(45, 90, 108)));
+    }
+    for radius in [4800., 3400., 1200.] {
+        p.add(Shape::closed_line(
+            ring(radius).to_vec(),
+            Stroke::new(1., LINE),
+        ));
+    }
+    p.add(Shape::convex_polygon(
+        ring(760.).to_vec(),
+        Color::from_rgb(11, 27, 43),
+        Stroke::new(1.5, rim),
+    ));
 }
 
 fn soccer_field(p: &Painter, at: &impl Fn([f32; 3]) -> Pos2) {

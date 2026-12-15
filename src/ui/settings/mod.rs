@@ -61,6 +61,7 @@ pub(super) fn render_settings_tabs(
         #[cfg(not(feature = "microsoft-store"))]
         ui.selectable_value(selected, SettingsTab::ItemSwapper, "Item Swapper");
         ui.selectable_value(selected, SettingsTab::Replays, "Replays");
+        ui.selectable_value(selected, SettingsTab::Tournaments, "Tournaments");
         ui.selectable_value(selected, SettingsTab::History, "History");
         ui.selectable_value(selected, SettingsTab::Support, "Support");
         if debug_enabled {
@@ -273,4 +274,13 @@ pub(super) fn render_launch_controls(
         );
     });
     arrange_action
+}
+
+fn is_vent(map: &str) -> bool {
+    let map = map.trim();
+    let code = map
+        .rsplit_once('.')
+        .filter(|(_, ext)| ext.eq_ignore_ascii_case("upk"))
+        .map_or(map, |(code, _)| code);
+    code.eq_ignore_ascii_case("Labs_Octagon_Vent_P") || code.eq_ignore_ascii_case("Vent")
 }

@@ -47,9 +47,58 @@ If Auto-detect cannot find the game, select the Rocket League folder manually.
 You can also change `TAGame/Config/DefaultStatsAPI.ini` manually.
 Set `PacketSendRate` to a value greater than `0`, for example `30.0`.
 
+### Linux Wayland fullscreen HUD
+
+On a Wayland session, the app automatically tries a separate layer-shell HUD.
+It requests the compositor's overlay layer so it can appear above a fullscreen
+game. KDE Plasma and Sway support this protocol; standard GNOME Wayland does not.
+Settings show a warning if the HUD is not ready. A protocol or EGL failure is
+logged in `app.log`, and the app returns to its ordinary window backend, which
+cannot guarantee visibility above fullscreen games on Wayland.
+
+The HUD has no keyboard focus and passes mouse input through to the game.
+Settings stay in a normal window; you can minimize it during play and restore it
+from the taskbar. Opening settings temporarily removes the HUD. **Arrange HUD**
+uses the existing interactive fullscreen window, then returns to layer-shell
+when you finish and close settings.
+
+The compositor chooses the output by default. To select a display explicitly,
+set its Wayland connector name before starting the app, for example:
+
+```bash
+RL_OVERLAY_WAYLAND_OUTPUT=DP-2 ./rl-platform-overlay
+```
+
+Use `wayland-info` to find connector names. To disable the layer-shell backend:
+
+```bash
+RL_OVERLAY_WAYLAND_LAYER_SHELL=0 ./rl-platform-overlay
+```
+
+Layer-shell does not provide global keyboard shortcuts. Existing keyboard
+hotkeys can depend on XWayland and compositor behavior; use the settings window
+or controller if they do not work while the game has focus. Fullscreen game
+stacking, fractional scaling, and display changes still need testing on each
+target compositor.
+
 ---
 
 ## Features
+
+### Tournaments
+
+Open **Tournaments** to see official start times in your local time zone,
+team sizes, modes, and live countdowns. Under **Time format**, choose **12-hour**
+(2:30 PM) or **24-hour** (14:30, the default). The app saves your choice.
+Second Chance entries have their own
+start times. Choose your schedule region to match the game. **Service default**
+uses the rank service account's region and can differ from yours.
+
+Enable **Show HUD reminders** for a 15-second notice at 15 and 5 minutes
+before each start. Leave the overlay running with the lobby HUD visible and
+settings closed. Reminders are off by default. The app checks the schedule
+every five minutes while the tab is open or reminders are enabled. Use
+**Refresh** to check sooner. Join tournaments in Rocket League.
 
 ### During a match
 
@@ -98,24 +147,34 @@ Set `PacketSendRate` to a value greater than `0`, for example `30.0`.
   select **Watch replay**. Download cloud-only matches first. To select a local
   folder, open **Uploader**. The viewer reads local files without a Ballchasing
   account or a running game.
-  Switch between **Top down** and **3D orbit**. Drag to rotate the 3D view,
-  adjust the zoom, or use **Follow** in either view to track the ball or a player.
+  The viewer shows the recorded score, clock, player stats and boost bars.
+  Toggle **Stats** to give the field more space. In narrow windows the roster
+  moves below the controls. **Pop out** opens a resizable window that keeps
+  playing while you browse other tabs. Move it to another monitor or select
+  **Full screen**. Press Escape to exit full screen. **Dock** or the window
+  close button returns playback to the library. **Close replay** ends playback.
+
+  Switch between **Top down** and **3D orbit**. Drag to rotate the 3D view.
+  Use the **Full field** menu to follow the ball or a player. **View options**
+  contains zoom, height guides, the ball trail, names and camera reset.
   **Keep ball in view** frames both the selected player and the ball. If the car
   disappears, the camera follows the ball until the player returns.
-  Drag the timeline to pause and seek. Use **-1f** and **+1f** to step through
-  recorded frames. Select a colored goal marker or scorer to watch from five
-  seconds before the goal. Toggle the ball trail in either view. In 3D, turn on **Height
-  guides** to see where airborne objects are above the field.
+  Drag the timeline to pause and seek. The outer transport buttons step one
+  recorded frame at a time. The inner buttons skip five seconds. Select a
+  colored goal marker or scorer to watch from five seconds before the goal.
   Player cars use original team-colored models chosen from recorded body IDs.
   The viewer uses the active team's preset when available and a generic sports
   car for unknown bodies. Top down emphasizes heading, while 3D shows flips and rolls.
   Dunk House and The Block use a schematic Hoops court with elevated rims
   in the library preview and both playback views.
-  Select **Show on dashboard** to follow the recorded match clock, team score,
+  Blade Ball recordings on Vent use a drawn octagonal preview and a schematic
+  court. The library shows **FFA** for Vent recordings without team scores.
+  The replay dashboard shows individual points and available boost readings.
+  Select **Dashboard** to follow the recorded match clock, team score,
   player stats and available boost readings as you play, pause or seek. If the
   dashboard is off, the viewer opens a temporary window on the selected monitor.
-  Leave the viewer to return to live data or close the temporary window.
-  In Dropshot, expand **Damage** in the viewer for player and team values
+  Toggle **Dashboard** off to return to live data or close the temporary window.
+  In Dropshot, **Stats** shows player and team damage
   at the playback time. **Preview play** shows **Final damage** for the last
   recorded roster. The replay dashboard includes a Damage column. Team totals
   require a recorded value for each listed player. Live dashboard damage

@@ -142,6 +142,9 @@ is not written to disk until you click the save button.
 - Check that lobby ranks are enabled in the overlay or dashboard settings.
 - Check that the player’s platform and account ID are correct.
 - Use **Refresh** in the local MMR panel if you changed accounts.
+- **Rank lookup failed** means the overlay could not retrieve a rank. Use
+  **Retry** in the local MMR panel for your own rank. Lobby lookups retry
+  automatically.
 - Rank access activates automatically; no separate login or API key is needed.
   If the service reports 429, wait before retrying. Contact support for a persistent 403.
 - Some profiles may return no playlist data until Rocket League has published
@@ -156,6 +159,24 @@ needs it.
 Use **Arrange HUD** from the launch controls. Move the panels, then choose
 **Done** to keep the layout or **Cancel** to undo the change. **Reset All** puts
 every movable panel back in its default position.
+
+### Wayland fullscreen HUD
+
+On supported Linux Wayland compositors, the app uses layer-shell for the HUD.
+Check `app.log` for HUD availability and any initialization
+or rendering errors. Standard GNOME Wayland does not support this protocol.
+The ordinary window fallback may stay behind a fullscreen game.
+
+Settings remain in a separate normal window. Restore it from the taskbar if
+global keyboard hotkeys do not work. The HUD is removed while settings or
+Arrange HUD is open. After arranging, select Done and close settings to return
+to the click-through layer-shell HUD.
+
+If the compositor chooses the wrong display, start with
+`RL_OVERLAY_WAYLAND_OUTPUT=DP-2 ./rl-platform-overlay`, using the connector name
+shown by `wayland-info`. Restart the app after changing this setting or after
+a display change that closes the HUD. To use the previous window backend, start
+with `RL_OVERLAY_WAYLAND_LAYER_SHELL=0 ./rl-platform-overlay`.
 
 ## Which report should I send?
 

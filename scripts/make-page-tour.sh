@@ -7,11 +7,11 @@ command -v magick >/dev/null || { echo "Install ImageMagick 7 first." >&2; exit 
 tour_dir="$(mktemp -d /tmp/rl-page-tour.XXXXXX)"
 RL_PAGE_TOUR_DIR="$tour_dir" cargo test --locked --lib capture_readme_pages -- --ignored
 
-pages=(01-setup 02-lobby 03-session 04-boost 05-dashboard 06-item-swapper
+pages=(01-setup 02-lobby 03-session 04-boost 05-dashboard 05b-tournaments 06-item-swapper
        07-engine-audio 08-uploader 09-replay-library 09b-replay-details
        10-replay-tools 11-history 11b-history-record 12-support 13-debug)
 titles=("Setup" "Overlay / Lobby" "Overlay / Session" "Overlay / Boost"
-        "Dashboard settings" "Item Swapper" "Engine Audio" "Replay uploader"
+        "Dashboard settings" "Tournaments" "Item Swapper" "Engine Audio" "Replay uploader"
         "Replay Library" "Replay details" "Replay tools" "Player History"
         "Player records" "Support" "Debug (optional)")
 frames=()

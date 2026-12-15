@@ -58,6 +58,8 @@ pub enum ConfirmAction {
 }
 
 pub struct MainApp {
+    #[cfg(target_os = "linux")]
+    wayland_overlay: Option<super::wayland_overlay::WaylandOverlay>,
     encounter_notice: super::encounter_notice::EncounterNotice,
     state: Arc<AppState>,
     repaint_context: Option<Arc<egui::Context>>,
@@ -92,6 +94,8 @@ pub struct MainApp {
 impl MainApp {
     pub fn new(state: Arc<AppState>, hwnd: Option<isize>) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            wayland_overlay: None,
             encounter_notice: super::encounter_notice::EncounterNotice::default(),
             state,
             repaint_context: None,
@@ -122,6 +126,24 @@ impl MainApp {
             item_swap_risk_accepted: false,
             settings_content_overflow: false,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_wayland_overlay(&mut self) {
+        self.wayland_overlay = super::wayland_overlay::WaylandOverlay::start(self.state.clone());
+    }
+
+    fn uses_native_overlay(&self, launched: bool, layout_mode: bool) -> bool {
+        #[cfg(target_os = "linux")]
+        if self
+            .wayland_overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.ready())
+        {
+            return launched && layout_mode;
+        }
+        let _ = layout_mode;
+        launched
     }
 
     fn sync_settings_window(&mut self, ctx: &egui::Context) {
@@ -696,6 +718,7 @@ mod tests {
                     #[cfg(not(feature = "microsoft-store"))]
                     (SettingsTab::ItemSwapper, OverlaySubtab::Lobby),
                     (SettingsTab::Replays, OverlaySubtab::Lobby),
+                    (SettingsTab::Tournaments, OverlaySubtab::Lobby),
                     (SettingsTab::History, OverlaySubtab::Lobby),
                     (SettingsTab::Support, OverlaySubtab::Lobby),
                 ] {
@@ -825,6 +848,7 @@ mod tests {
                 #[cfg(not(feature = "microsoft-store"))]
                 (SettingsTab::ItemSwapper, OverlaySubtab::Lobby),
                 (SettingsTab::Replays, OverlaySubtab::Lobby),
+                (SettingsTab::Tournaments, OverlaySubtab::Lobby),
                 (SettingsTab::History, OverlaySubtab::Lobby),
                 (SettingsTab::Support, OverlaySubtab::Lobby),
             ] {
@@ -930,6 +954,7 @@ pub(super) enum SettingsTab {
     #[cfg(not(feature = "microsoft-store"))]
     ItemSwapper,
     Replays,
+    Tournaments,
     History,
     Support,
     Debug,
@@ -938,7 +963,7 @@ pub(super) enum SettingsTab {
 impl eframe::App for MainApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         let is_launched = self.state.flags.is_launched.load(Ordering::SeqCst);
-        if is_launched {
+        if self.uses_native_overlay(is_launched, self.state.system.config.load().layout_mode) {
             [0.0, 0.0, 0.0, 0.0]
         } else {
             [0.12, 0.12, 0.12, 1.0]
@@ -1043,9 +1068,10 @@ impl eframe::App for MainApp {
         let show_boost_hud =
             is_launched && config.show_teammate_boost && !show_settings && !config.layout_mode;
         let show_dashboard = config.dashboard_enabled;
-        let mouse_passthrough = is_launched && !show_settings && !config.layout_mode;
+        let native_overlay = self.uses_native_overlay(is_launched, config.layout_mode);
+        let mouse_passthrough = native_overlay && !show_settings && !config.layout_mode;
         #[allow(unused_mut)]
-        let mut target_size = if is_launched {
+        let mut target_size = if native_overlay {
             config.window_size
         } else {
             [760.0, 820.0]
@@ -1081,7 +1107,7 @@ impl eframe::App for MainApp {
         }
 
         #[cfg(not(target_os = "windows"))]
-        if is_launched {
+        if native_overlay {
             fullscreen = true;
         }
 
@@ -1102,7 +1128,7 @@ impl eframe::App for MainApp {
         }
 
         let viewport_state = (
-            is_launched,
+            native_overlay,
             show_settings,
             mouse_passthrough,
             fullscreen,
@@ -1110,7 +1136,7 @@ impl eframe::App for MainApp {
             target_size,
         );
         if self.last_viewport_state != Some(viewport_state) {
-            if is_launched {
+            if native_overlay {
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                     egui::WindowLevel::AlwaysOnTop,
                 ));
@@ -1119,8 +1145,8 @@ impl eframe::App for MainApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(mouse_passthrough));
             if self
                 .last_viewport_state
-                .is_none_or(|previous| previous.0 != is_launched)
-                || (is_launched
+                .is_none_or(|previous| previous.0 != native_overlay)
+                || (native_overlay
                     && self
                         .last_viewport_state
                         .is_some_and(|previous| previous.5 != target_size))
@@ -1134,7 +1160,7 @@ impl eframe::App for MainApp {
             self.last_viewport_state = Some(viewport_state);
         }
 
-        if is_launched {
+        if native_overlay {
             // 1. Unified Background (Transparent)
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 0)))
@@ -1142,6 +1168,7 @@ impl eframe::App for MainApp {
                     if show_hud {
                         render_overlay(ctx, &self.state);
                         self.encounter_notice.render(ctx, &self.state);
+                        super::tournaments::reminder(ctx, &self.state);
                     }
                     if show_session_overlay {
                         render_session_overlay(ctx, &self.state);
@@ -1378,7 +1405,11 @@ impl eframe::App for MainApp {
                             ui.add_space(100.0);
                             ui.heading("RL Platform Overlay");
                             ui.add_space(20.0);
-                            ui.label("The overlay is currently stopped.");
+                            ui.label(if is_launched {
+                                "The overlay is running. You can minimize this window."
+                            } else {
+                                "The overlay is currently stopped."
+                            });
                             ui.add_space(20.0);
                             if ui
                                 .button(egui::RichText::new("Open Settings").heading())
@@ -1391,10 +1422,19 @@ impl eframe::App for MainApp {
                             }
                             ui.add_space(10.0);
                             if ui
-                                .button(egui::RichText::new("Launch Overlay").heading())
+                                .button(
+                                    egui::RichText::new(if is_launched {
+                                        "Stop Overlay"
+                                    } else {
+                                        "Launch Overlay"
+                                    })
+                                    .heading(),
+                                )
                                 .clicked()
                             {
-                                if crate::input::try_launch_overlay(
+                                if is_launched {
+                                    self.state.flags.is_launched.store(false, Ordering::SeqCst);
+                                } else if crate::input::try_launch_overlay(
                                     &self.state,
                                     "stopped_screen_button",
                                 ) {
@@ -1424,6 +1464,7 @@ impl eframe::App for MainApp {
 
         self.render_confirm_modal(ctx);
 
+        super::settings::replay_viewer::show_window(ctx);
         let replay_feed = super::settings::replay_viewer::dashboard_feed(ctx);
         if show_dashboard || replay_feed.is_some() {
             render_dashboard_viewport(
@@ -1604,6 +1645,14 @@ impl MainApp {
         }
 
         render_update_notice(ui, &self.state);
+        #[cfg(target_os = "linux")]
+        if let Some(overlay) = &self.wayland_overlay
+            && !overlay.ready()
+        {
+            ui.small(
+                "Wayland layer-shell HUD is starting or unavailable. See app.log for details.",
+            );
+        }
         render_settings_tabs(ui, &mut self.settings_tab, self.state.debug_enabled);
         if self.settings_tab == SettingsTab::Overlay {
             render_overlay_subtabs(ui, &mut self.overlay_subtab);
@@ -1682,6 +1731,7 @@ impl MainApp {
                         &mut self.confirm_modal,
                     ),
                 },
+                SettingsTab::Tournaments => super::tournaments::render(ui, &self.state, config_edit, &mut changed),
                 SettingsTab::Session => super::settings::session_insights::render(ui,&self.state),
                 SettingsTab::Dashboard => super::settings::render_dashboard_settings_tab(
                     ui,

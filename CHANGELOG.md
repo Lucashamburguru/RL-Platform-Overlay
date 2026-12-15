@@ -6,6 +6,19 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+### Added
+
+- **Tournaments** shows the schedule for your region. Select the 12-hour or 24-hour clock. You can set HUD reminders for 15 minutes and 5 minutes before each start.
+- **Replay viewer** shows the match clock, scores, player stats, and boost. Select **Stats** to hide or show the player list.
+- Select **Pop out** to play a replay in a separate window. Select **Dock** to return to the library. The viewer keeps the playback position and camera settings.
+- You can follow the ball or a player, move one frame at a time, and select a goal marker to see the preceding play.
+- On Linux, the HUD can appear above a full-screen game if the Wayland compositor supports layer-shell.
+
+### Fixed
+
+- The replay viewer now shows cars in Blade Ball matches. The library shows a diagram of Vent and individual points for these matches.
+- The lobby HUD and dashboard show **Rank lookup failed** if the rank service cannot supply a rank. The app tries the lobby lookup again automatically.
+
 ---
 
 ## [0.1.66] - 2026-12-12

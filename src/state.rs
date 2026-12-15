@@ -80,6 +80,9 @@ pub struct Config {
     pub show_peak_rank: bool,
     pub history_enabled: bool,
     pub lobby_history_indicators_enabled: bool,
+    pub tournament_region: String,
+    pub tournament_12_hour_clock: bool,
+    pub tournament_reminders: bool,
     pub encounter_notices_enabled: bool,
     pub encounter_notice_min_games: u32,
     pub debug_logging_enabled: bool,
@@ -170,6 +173,9 @@ impl Default for Config {
             show_peak_rank: false,
             history_enabled: false,
             lobby_history_indicators_enabled: true,
+            tournament_region: String::new(),
+            tournament_12_hour_clock: false,
+            tournament_reminders: false,
             encounter_notices_enabled: false,
             encounter_notice_min_games: 1,
             debug_logging_enabled: false,
@@ -1225,6 +1231,7 @@ pub struct MmrState {
     pub debug_scrape_status: Arc<std::sync::Mutex<String>>,
     pub debug_tracker_logs: Arc<std::sync::Mutex<VecDeque<String>>>,
     pub local_mmr: ArcSwap<LocalMmrState>,
+    pub(crate) failed_lobby_lookups: ArcSwap<HashMap<String, std::time::Instant>>,
     pub local_mmr_refresh: std::sync::Mutex<LocalMmrRefreshCoordinator>,
 }
 
@@ -1313,6 +1320,7 @@ pub struct AppState {
     #[cfg(not(feature = "microsoft-store"))]
     pub item_swapper: crate::item_swapper::ItemSwapperState,
     pub hoops_fixer: HoopsFixerState,
+    pub(crate) tournaments: crate::tournaments::ScheduleState,
     pub mmr: MmrState,
     pub history: HistoryState,
 
@@ -1540,11 +1548,13 @@ impl AppState {
                 hoops_fixer_logs: Arc::new(std::sync::Mutex::new(Vec::new())),
                 running: AtomicBool::new(false),
             },
+            tournaments: Default::default(),
             mmr: MmrState {
                 xuid_gamertag_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 debug_scrape_status: Arc::new(std::sync::Mutex::new("Idle".to_string())),
                 debug_tracker_logs: Arc::new(std::sync::Mutex::new(VecDeque::new())),
                 local_mmr: ArcSwap::from_pointee(LocalMmrState::default()),
+                failed_lobby_lookups: ArcSwap::from_pointee(HashMap::new()),
                 local_mmr_refresh: std::sync::Mutex::new(LocalMmrRefreshCoordinator::default()),
             },
             history: HistoryState {

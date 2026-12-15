@@ -11,6 +11,9 @@ pub(super) struct Filters {
     date: String,
 }
 fn mode(row: &ReplayCacheRow) -> &str {
+    if row.metadata.as_ref().is_some_and(blade_ball_entry) {
+        return "Blade Ball";
+    }
     row.metadata.as_ref().map_or("", |e| e.match_type.trim())
 }
 
@@ -209,7 +212,13 @@ fn scoreboard(ui: &mut egui::Ui, entry: &crate::replay_metadata::ReplayMetadataE
         return;
     }
     let mut players: Vec<_> = entry.players.iter().collect();
-    players.sort_by_key(|p| p.team.unwrap_or(2));
+    let columns = if blade_ball_entry(entry) {
+        players.sort_by_key(|p| std::cmp::Reverse(p.score));
+        1
+    } else {
+        players.sort_by_key(|p| p.team.unwrap_or(2));
+        5
+    };
     let width = ui.available_width();
     let step = (width / 10.).clamp(17., 43.);
     for i in 0..=players.len() {
@@ -240,7 +249,7 @@ fn scoreboard(ui: &mut egui::Ui, entry: &crate::replay_metadata::ReplayMetadataE
             )
         };
         let mut label = rect;
-        label.max.x -= step * 5.5;
+        label.max.x -= step * (columns as f32 + 0.5);
         p.with_clip_rect(label).text(
             rect.left_center() + vec2(3., 0.),
             Align2::LEFT_CENTER,
@@ -248,16 +257,18 @@ fn scoreboard(ui: &mut egui::Ui, entry: &crate::replay_metadata::ReplayMetadataE
             FontId::proportional(12.),
             color,
         );
-        for (j, value) in values.iter().enumerate() {
+        for (j, value) in values.iter().take(columns).enumerate() {
             p.text(
-                rect.right_center() - vec2(step * (4.5 - j as f32), 0.),
+                rect.right_center() - vec2(step * (columns as f32 - 0.5 - j as f32), 0.),
                 Align2::CENTER_CENTER,
                 value,
                 FontId::proportional(12.),
                 Color::LIGHT_GRAY,
             );
         }
-        response.on_hover_text(if i == 0 {
+        response.on_hover_text(if i == 0 && columns == 1 {
+            "Points"
+        } else if i == 0 {
             "Points · Goals · Assists · Saves · Shots"
         } else {
             name
@@ -285,7 +296,12 @@ pub(super) fn await_preview(ctx: &egui::Context, index: usize) {
 }
 
 // Fill both thumbnail and banner while preserving the screenshot's 2:1 aspect.
-fn arena(ui: &egui::Ui, r: Rect, artwork: Option<usize>) {
+fn arena(ui: &egui::Ui, r: Rect, row: &ReplayCacheRow) {
+    if row.map == "Vent" {
+        replay_viewer::vent_preview(&ui.painter_at(r), r);
+        return;
+    }
+    let artwork = row.artwork;
     let p = ui.painter();
     let Some(tile) = artwork else {
         p.rect_filled(r, 5., Color::from_rgb(36, 50, 72));
@@ -336,15 +352,19 @@ fn card(
     }
     let mut inner = rect.shrink(8.);
     if inner.width() > 206. {
-        arena(
-            ui,
-            Rect::from_min_size(inner.min, vec2(65., 50.)),
-            row.artwork,
-        );
+        arena(ui, Rect::from_min_size(inner.min, vec2(65., 50.)), row);
         inner.min.x += 74.;
     }
     let mid = inner.right() - 23.;
-    {
+    if row.metadata.as_ref().is_some_and(blade_ball_entry) {
+        p.text(
+            egui::pos2(mid, inner.top() + 10.),
+            Align2::CENTER_CENTER,
+            "FFA",
+            FontId::proportional(12.),
+            Color::from_rgb(85, 219, 214),
+        );
+    } else {
         let [blue, orange] = score_parts(row.metadata.as_ref());
         for (dx, anchor, text, color) in [
             (-4., Align2::RIGHT_CENTER, blue, replay_team_color(Some(0))),
@@ -461,14 +481,26 @@ fn inspector(
     ui.add_space(4.);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 108.), egui::Sense::hover());
     let p = ui.painter_at(rect);
-    arena(ui, rect, row.artwork);
-    let center = rect.center() - vec2(0., 5.);
+    arena(ui, rect, row);
+    let center = if row.map == "Vent" && rect.width() > 230. {
+        rect.left_center() + vec2(rect.width() * 0.66, 0.)
+    } else {
+        rect.center() - vec2(0., 5.)
+    };
     p.rect_filled(
         Rect::from_center_size(center, vec2(122., 63.)),
         7.,
         Color::from_rgba_unmultiplied(9, 16, 32, 224),
     );
-    {
+    if row.metadata.as_ref().is_some_and(blade_ball_entry) {
+        p.text(
+            center - vec2(0., 10.),
+            Align2::CENTER_CENTER,
+            "Blade Ball",
+            FontId::proportional(19.),
+            Color::from_rgb(85, 219, 214),
+        );
+    } else {
         let [a, b] = score_parts(row.metadata.as_ref());
         for (dx, text, color) in [
             (-32., a, replay_team_color(Some(0))),
@@ -503,11 +535,15 @@ fn inspector(
     if row.has_local {
         ui.add_enabled_ui(valid && current, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (label, dashboard) in [("▶ Watch replay", false), ("Dashboard", true)] {
-                    let mut button = egui::Button::new(label).min_size(vec2(92., 29.));
-                    if !dashboard {
-                        button = button.fill(Color::from_rgb(52, 92, 197));
-                    }
+                for (button, dashboard) in [
+                    (replay_viewer::watch_button(), false),
+                    (
+                        egui::Button::new("Dashboard")
+                            .corner_radius(8)
+                            .min_size(vec2(92., 30.)),
+                        true,
+                    ),
+                ] {
                     if ui.add(button).clicked() {
                         replay_viewer::open(
                             ui.ctx(),
@@ -542,6 +578,85 @@ fn inspector(
 mod tests {
     use super::*;
     use crate::replay_metadata::{ReplayMetadataEntry, ReplayPlayerMetadata};
+    #[test]
+    fn vent_replays_show_free_for_all_without_inventing_team_scores() {
+        let mut entry = ReplayMetadataEntry {
+            map_name: "Labs_Octagon_Vent_P".into(),
+            match_type: "Online".into(),
+            ..Default::default()
+        };
+        for map in ["Labs_Octagon_Vent_P", "Vent", "labs_octagon_vent_p.upk"] {
+            entry.map_name = map.into();
+            let row = replay_cache_row("test.replay", Some(&entry));
+            assert_eq!(row.map, "Vent");
+            assert_eq!(row.score, "FFA");
+            assert_eq!(mode(&row), "Blade Ball");
+        }
+        entry.team0_score = Some(2);
+        assert_eq!(score_label(&entry), "2-?");
+    }
+    #[tokio::test]
+    async fn vent_library_preview_shows_mode_and_points() {
+        let entry = ReplayMetadataEntry {
+            map_name: "Labs_Octagon_Vent_P".into(),
+            duration_seconds: Some(183),
+            display_name: "Sample match".into(),
+            players: vec![ReplayPlayerMetadata {
+                name: "Pilot".into(),
+                score: Some(610),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let row = replay_cache_row("sample.replay", Some(&entry));
+        let ctx = egui::Context::default();
+        let state = AppState::new();
+        let size = [480., 440.];
+        let output = crate::ui::review_renderer::run_ui(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                ..Default::default()
+            },
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(320., 66.), egui::Sense::click());
+                    card(ui, &row, rect, response, true, false, "");
+                    inspector(
+                        ui,
+                        &row,
+                        &state,
+                        &mut Config::default(),
+                        &mut false,
+                        false,
+                        false,
+                    );
+                });
+            },
+        );
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        for expected in ["FFA", "Blade Ball", "Pts", "610"] {
+            assert!(labels.contains(&expected));
+        }
+        assert!(!labels.contains(&"?"));
+        let path = std::env::var_os("RL_VIEWER_PREVIEW")
+            .map(|dir| std::path::Path::new(&dir).join("vent-library.png"));
+        crate::ui::review_renderer::ReviewRenderer::default().capture(
+            &ctx,
+            &output,
+            size,
+            path.as_deref(),
+        );
+    }
+
     #[test]
     fn match_filters_and_unambiguous_results() {
         let mut entry = ReplayMetadataEntry {

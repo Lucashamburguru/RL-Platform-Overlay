@@ -1,11 +1,14 @@
 use crate::mmr::TrackerSnapshot;
 use crate::session::SessionMode;
-use crate::state::{AppState, LocalPlayerIdentity, PlayerInfo, standard_team};
+use crate::state::{
+    AppState, LocalMmrState, LocalPlayerIdentity, MmrState, PlayerInfo, standard_team,
+};
 use eframe::egui;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use super::common::{
     overlay_boost_color, overlay_disconnected_color, overlay_local_text_color, overlay_muted_color,
@@ -212,7 +215,6 @@ pub(super) fn render_overlay(ctx: &egui::Context, state: &Arc<AppState>) {
         };
         let local_identity = state.game.local_player_identity.load();
         let local_player_name = state.game.local_player_name.load();
-        let local_mmr = state.mmr.local_mmr.load();
         let session = state.game.session.load();
         let history_summaries = state.history.player_summaries.load();
         draw_lobby_panel(
@@ -222,7 +224,7 @@ pub(super) fn render_overlay(ctx: &egui::Context, state: &Arc<AppState>) {
             state.flags.is_connected.load(Ordering::SeqCst),
             Some(&local_identity),
             Some(local_player_name.as_str()),
-            local_mmr.current.as_ref(),
+            &state.mmr,
             session.active_mode,
             Some(&history_summaries),
             None,
@@ -249,11 +251,13 @@ pub(super) fn draw_lobby_panel(
     is_connected: bool,
     local_identity: Option<&LocalPlayerIdentity>,
     local_player_name: Option<&str>,
-    local_mmr: Option<&TrackerSnapshot>,
+    mmr_state: &MmrState,
     session_mode: SessionMode,
     history_summaries: Option<&HashMap<String, crate::history::PlayerHistorySummary>>,
     scale_override: Option<f32>,
 ) {
+    let local_mmr = mmr_state.local_mmr.load();
+    let failed_lookups = mmr_state.failed_lobby_lookups.load();
     let scale = scale_override.unwrap_or(config.ui_scale);
     let (fill, stroke) = match config.lobby_theme {
         crate::state::LobbyTheme::Glass => (
@@ -367,7 +371,8 @@ pub(super) fn draw_lobby_panel(
                         content_width,
                         local_identity,
                         local_player_name,
-                        local_mmr,
+                        &local_mmr,
+                        &failed_lookups,
                         player_count,
                         session_mode,
                         history_summaries,
@@ -404,7 +409,8 @@ fn render_lobby_player_row(
     content_width: f32,
     local_identity: Option<&LocalPlayerIdentity>,
     local_player_name: Option<&str>,
-    local_mmr: Option<&TrackerSnapshot>,
+    local_mmr: &LocalMmrState,
+    failed_lookups: &HashMap<String, Instant>,
     player_count: usize,
     session_mode: SessionMode,
     history_summaries: Option<&HashMap<String, crate::history::PlayerHistorySummary>>,
@@ -414,7 +420,14 @@ fn render_lobby_player_row(
     let mmr = player
         .mmr
         .as_ref()
-        .or_else(|| is_local.then_some(local_mmr).flatten());
+        .or_else(|| is_local.then_some(local_mmr.current.as_ref()).flatten());
+    let rank = select_display_rank(mmr, session_mode, player_count, config.show_peak_rank);
+    let rank_failed = rank.is_none()
+        && if is_local {
+            !local_mmr.error.is_empty()
+        } else {
+            crate::mmr::lobby_rank_lookup_failed(player, failed_lookups)
+        };
     let name_color = if is_local {
         overlay_local_text_color()
     } else if player.is_bot {
@@ -427,30 +440,29 @@ fn render_lobby_player_row(
         render_compact_row(
             ui,
             player,
-            mmr,
+            rank,
+            rank_failed,
             is_local,
             name_color,
             config,
             scale,
             content_width,
             team_color,
-            player_count,
-            session_mode,
             history_summaries,
         );
     } else {
         render_expanded_row_v2(
             ui,
             player,
-            mmr,
+            rank,
+            rank_failed,
+            mmr.is_none(),
             is_local,
             name_color,
             config,
             scale,
             content_width,
             team_color,
-            player_count,
-            session_mode,
             history_summaries,
         );
     }
@@ -460,15 +472,14 @@ fn render_lobby_player_row(
 fn render_compact_row(
     ui: &mut egui::Ui,
     player: &PlayerInfo,
-    mmr: Option<&TrackerSnapshot>,
+    rank: Option<RankDisplay<'_>>,
+    rank_failed: bool,
     is_local: bool,
     name_color: egui::Color32,
     config: &crate::state::Config,
     scale: f32,
     content_width: f32,
     team_color: egui::Color32,
-    player_count: usize,
-    session_mode: SessionMode,
     history_summaries: Option<&HashMap<String, crate::history::PlayerHistorySummary>>,
 ) {
     let accent_width = 3.0 * scale;
@@ -500,11 +511,12 @@ fn render_compact_row(
                 render_you_badge(ui, scale);
             }
 
-            if let (true, Some(rank)) = (
-                config.show_lobby_ranks,
-                select_display_rank(mmr, session_mode, player_count, config.show_peak_rank),
-            ) {
-                render_mmr_badge(ui, rank, false, scale);
+            if config.show_lobby_ranks {
+                if let Some(rank) = rank {
+                    render_mmr_badge(ui, rank, false, scale);
+                } else if rank_failed {
+                    render_rank_lookup_failed(ui, scale);
+                }
             }
 
             if !is_local
@@ -544,15 +556,15 @@ fn render_compact_row(
 fn render_expanded_row_v2(
     ui: &mut egui::Ui,
     player: &PlayerInfo,
-    mmr: Option<&TrackerSnapshot>,
+    rank: Option<RankDisplay<'_>>,
+    rank_failed: bool,
+    missing_mmr: bool,
     is_local: bool,
     name_color: egui::Color32,
     config: &crate::state::Config,
     scale: f32,
     content_width: f32,
     team_color: egui::Color32,
-    player_count: usize,
-    session_mode: SessionMode,
     history_summaries: Option<&HashMap<String, crate::history::PlayerHistorySummary>>,
 ) {
     let accent_width = 3.0 * scale;
@@ -605,12 +617,6 @@ fn render_expanded_row_v2(
                 if config.show_lobby_ranks {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0 * scale;
-                        let rank = select_display_rank(
-                            mmr,
-                            session_mode,
-                            player_count,
-                            config.show_peak_rank,
-                        );
                         let show_matches = config.show_lobby_matches
                             && rank.is_some_and(|rank| rank.matches.is_some_and(|n| n > 0));
 
@@ -626,7 +632,9 @@ fn render_expanded_row_v2(
                                     .color(overlay_subtle_color()),
                                 );
                             }
-                        } else if should_fetch_rank(player) {
+                        } else if rank_failed {
+                            render_rank_lookup_failed(ui, scale);
+                        } else if missing_mmr && should_fetch_rank(player) {
                             ui.label(
                                 egui::RichText::new("Fetching rank...")
                                     .color(overlay_subtle_color())
@@ -842,6 +850,16 @@ fn mmr_badge_rating_text(rank: &str, rating: i32) -> String {
     } else {
         rating.to_string()
     }
+}
+
+pub(super) const RANK_LOOKUP_FAILED: &str = "Rank lookup failed";
+
+fn render_rank_lookup_failed(ui: &mut egui::Ui, scale: f32) {
+    ui.label(
+        egui::RichText::new(RANK_LOOKUP_FAILED)
+            .color(ui.visuals().warn_fg_color)
+            .size(8.5 * scale),
+    );
 }
 
 #[allow(dead_code)]
@@ -1107,6 +1125,77 @@ mod tests {
             primary_id: primary_id.to_string(),
             platform: platform.to_string(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn failed_rank_lookup_is_visible_in_both_lobby_layouts() {
+        use crate::state::{Config, LobbyDisplayMode};
+        use crate::ui::review_renderer::{ReviewRenderer, run_ui};
+
+        let state = AppState::new();
+        state
+            .mmr
+            .failed_lobby_lookups
+            .store(Arc::new(HashMap::from([(
+                "epic|456|0".into(),
+                Instant::now() + std::time::Duration::from_secs(120),
+            )])));
+        let local = PlayerInfo {
+            is_local: true,
+            mmr: Some(preview_mmr(944, "Unranked")),
+            ..player("Local player", "Steam|123|0", "Steam")
+        };
+        let opponent = PlayerInfo {
+            team: 1,
+            ..player("Opponent", "Epic|456|0", "Epic")
+        };
+        let players = [local, opponent];
+        for (mode, filename) in [
+            (LobbyDisplayMode::Compact, "rank-failure-compact.png"),
+            (LobbyDisplayMode::Expanded, "rank-failure-expanded.png"),
+        ] {
+            let config = Config {
+                show_lobby_ranks: true,
+                lobby_display_mode: mode,
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            egui_extras::install_image_loaders(&ctx);
+            let size = [420.0, 240.0];
+            let mut renderer = ReviewRenderer::default();
+            let frame = || {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                    ..Default::default()
+                };
+                run_ui(&ctx, input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        draw_lobby_panel(
+                            ui,
+                            &players,
+                            &config,
+                            true,
+                            None,
+                            None,
+                            &state.mmr,
+                            SessionMode::Twos,
+                            None,
+                            Some(1.0),
+                        );
+                    });
+                })
+            };
+            renderer.capture(&ctx, &frame(), size, None);
+            let output = frame();
+            let path = std::env::var_os("RL_DASHBOARD_REVIEW_DIR")
+                .map(|dir| std::path::PathBuf::from(dir).join(filename));
+            renderer.capture(&ctx, &output, size, path.as_deref());
+            for expected in [RANK_LOOKUP_FAILED, "MMR 944"] {
+                assert!(output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == expected)
+                }), "missing lobby label in {filename}: {expected}");
+            }
         }
     }
 

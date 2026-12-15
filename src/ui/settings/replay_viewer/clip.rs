@@ -3,8 +3,21 @@ use crate::ui::dashboard::{ReplayBoard, ReplayPlayer};
 use boxcars::{ActorId, Attribute, ParserBuilder, Vector3f};
 use std::{collections::HashMap, io::Read, path::Path, sync::Arc};
 
+const BLADE_CAR: &str = "GameInfo_BladeBall.GameInfo.GameInfo_BladeBall:Archetype.CarArchetype";
+
+fn is_car(kind: &str) -> bool {
+    kind.starts_with("Archetypes.Car.") || kind == BLADE_CAR
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Court {
+    Soccer,
+    Hoops,
+    Vent,
+}
+
 pub(super) struct Clip {
-    pub hoops: bool,
+    pub court: Court,
     pub frames: Vec<Sample>,
     pub goals: Vec<Goal>,
     pub players: Vec<(usize, String)>,
@@ -72,6 +85,7 @@ fn scoreboard(
     scores: [u32; 2],
     seconds: Option<u32>,
     overtime: bool,
+    blade_ball: bool,
 ) -> ReplayBoard {
     let mut players = Vec::new();
     let mut boosts = HashMap::new();
@@ -106,6 +120,7 @@ fn scoreboard(
     }
     players.sort_unstable_by_key(|(id, p)| (p.team, std::cmp::Reverse(p.score), *id));
     ReplayBoard {
+        blade_ball,
         scores,
         seconds,
         overtime,
@@ -149,7 +164,14 @@ impl Clip {
             .map_err(|_| "Unsupported replay format or damaged movement data.")?;
         let mut info = crate::replay_metadata::ReplayMetadataEntry::default();
         crate::replay_metadata::apply_properties(&mut info, &replay.properties);
-        let hoops = is_hoops(&info.map_name, &replay.objects);
+        let blade_ball = replay.objects.iter().any(|name| name == BLADE_CAR);
+        let court = if super::super::is_vent(&info.map_name) {
+            Court::Vent
+        } else if is_hoops(&info.map_name, &replay.objects) {
+            Court::Hoops
+        } else {
+            Court::Soccer
+        };
         let network = replay.network_frames.ok_or("Missing movement data.")?;
         let mut frames = Vec::new();
         let mut actors = HashMap::<ActorId, Actor>::new();
@@ -197,7 +219,7 @@ impl Clip {
                     ..Default::default()
                 };
                 let ball = kind.starts_with("Archetypes.Ball.");
-                if ball || kind.starts_with("Archetypes.Car.") {
+                if ball || is_car(kind) {
                     actor.body = Some(Body {
                         style: Default::default(),
                         serial,
@@ -321,6 +343,7 @@ impl Clip {
                     if !body.ball && !body.name.is_empty() && players.len() < 64 {
                         players.entry(player.serial).or_insert_with(|| {
                             let side = match body.team {
+                                _ if blade_ball => "Player",
                                 Some(0) => "Blue",
                                 Some(1) => "Orange",
                                 _ => "Player",
@@ -343,7 +366,7 @@ impl Clip {
                 bodies.push(body);
             }
             bodies.sort_unstable_by_key(|b| b.serial);
-            let next = scoreboard(&actors, scores, seconds, overtime);
+            let next = scoreboard(&actors, scores, seconds, overtime, blade_ball);
             if next.players.len() > 64 {
                 return Err("Too many players for replay playback.".into());
             }
@@ -376,7 +399,7 @@ impl Clip {
             })
             .collect();
         Ok(Self {
-            hoops,
+            court,
             frames,
             goals,
             players: players.into_iter().collect(),
@@ -438,6 +461,16 @@ impl Clip {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blade_ball_vehicles_exclude_components_and_ball_spawners() {
+        assert!(super::is_car(super::BLADE_CAR));
+        assert!(super::is_car("Archetypes.Car.Car_Default"));
+        for suffix in [".Boost", ".Dodge", ".Jump", ".StunlockArchetype"] {
+            assert!(!super::is_car(&format!("{}{suffix}", super::BLADE_CAR)));
+        }
+        assert!(!super::is_car("Archetypes.Ball.Ball_Blade"));
+    }
+
     #[test]
     fn viewer_uses_matching_team_preset() {
         use super::super::cars::Style;
@@ -521,12 +554,12 @@ mod tests {
                 },
             ),
         ]);
-        let board = scoreboard(&actors, [0, 1], Some(240), false);
+        let board = scoreboard(&actors, [0, 1], Some(240), false, false);
         assert_eq!(board.players.len(), 2);
         assert_eq!(board.players[0].boost, Some(50));
         assert_eq!(board.players[1].boost, None);
         actors.remove(&ActorId(4));
-        let after = scoreboard(&actors, [0, 1], Some(239), false);
+        let after = scoreboard(&actors, [0, 1], Some(239), false, false);
         assert_eq!(after.players[0].boost, None);
         assert_eq!(after.players[0].goals, 1);
         assert_eq!(after.players[0].score, 120);

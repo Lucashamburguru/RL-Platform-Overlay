@@ -88,13 +88,15 @@ async fn fetch_from(
     client: &wreq::Client,
     host: &str,
     credential_path: &Path,
-    player_id: &str,
+    route: &str,
 ) -> Result<String, MmrError> {
-    let key = installation_key(credential_path)?;
-    let url = format!(
-        "{host}/get-skills?playerId={}",
-        urlencoding::encode(player_id)
-    );
+    let path = credential_path.to_owned();
+    let key = tokio::task::spawn_blocking(move || installation_key(&path))
+        .await
+        .map_err(|_| {
+            MmrError::ProviderResponse("Could not load the rank service credential.".into())
+        })??;
+    let url = format!("{host}/{route}");
     let mut response = client.get(&url).bearer_auth(&key).send().await?;
     if response.status().as_u16() == 401 {
         let registration = client
@@ -111,13 +113,40 @@ async fn fetch_from(
     if !response.status().is_success() {
         return Err(MmrError::HttpStatus(response.status().as_u16()));
     }
-    response
-        .text()
-        .await
-        .map_err(|error| MmrError::Decode(error.to_string()))
+    use futures_util::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len() + chunk.len() > 1024 * 1024 {
+            return Err(MmrError::Decode("Rank service response too large.".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| MmrError::Decode("Invalid rank service response.".into()))
 }
 
 pub(crate) async fn fetch_skills(player_id: &str) -> Result<String, MmrError> {
+    fetch(&format!(
+        "get-skills?playerId={}",
+        urlencoding::encode(player_id)
+    ))
+    .await
+}
+
+fn schedule_route(region: &str) -> String {
+    if region.is_empty() {
+        "get-tournaments".into()
+    } else {
+        format!("get-tournaments?region={}", urlencoding::encode(region))
+    }
+}
+
+pub(crate) async fn fetch_schedule(region: &str) -> Result<String, MmrError> {
+    fetch(&schedule_route(region)).await
+}
+
+async fn fetch(route: &str) -> Result<String, MmrError> {
     let client = CLIENT.as_ref().map_err(|_| {
         MmrError::ProviderResponse("Could not initialize the rank service connection.".into())
     })?;
@@ -128,7 +157,7 @@ pub(crate) async fn fetch_skills(player_id: &str) -> Result<String, MmrError> {
             )
         })?
         .join("rank-service.json");
-    fetch_from(client, SERVICE_URL, &path, player_id).await
+    fetch_from(client, SERVICE_URL, &path, route).await
 }
 
 #[cfg(test)]
@@ -176,15 +205,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schedules_use_the_same_private_service_auth_without_player_id() {
+        assert_eq!(schedule_route(""), "get-tournaments");
+        let (host, server) = fixture(&[401, 201, 200]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = wreq::Client::builder().no_proxy().build().unwrap();
+        fetch_from(
+            &client,
+            &host,
+            &dir.path().join("key"),
+            &schedule_route("USE"),
+        )
+        .await
+        .unwrap();
+        let requests = server.await.unwrap();
+        for i in [0, 2] {
+            assert!(requests[i].starts_with("GET /get-tournaments?region=USE "));
+            assert!(
+                requests[i]
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer rlpo_")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn automatically_registers_and_reuses_private_installation_credential() {
         let (host, server) = fixture(&[401, 201, 200, 200]).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rank-service.json");
         let client = wreq::Client::builder().no_proxy().build().unwrap();
-        fetch_from(&client, &host, &path, "Steam|123|0")
+        fetch_from(&client, &host, &path, "get-skills?playerId=Steam%7C123%7C0")
             .await
             .unwrap();
-        fetch_from(&client, &host, &path, "Steam|123|0")
+        fetch_from(&client, &host, &path, "get-skills?playerId=Steam%7C123%7C0")
             .await
             .unwrap();
         let requests = server.await.unwrap();
@@ -220,7 +274,7 @@ mod tests {
         let key = installation_key(&path).unwrap();
         let client = wreq::Client::builder().no_proxy().build().unwrap();
         assert!(matches!(
-            fetch_from(&client, &host, &path, "Steam|123|0").await,
+            fetch_from(&client, &host, &path, "get-skills?playerId=Steam%7C123%7C0").await,
             Err(MmrError::HttpStatus(403))
         ));
         assert_eq!(installation_key(&path).unwrap(), key);

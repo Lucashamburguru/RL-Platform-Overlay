@@ -14,5 +14,8 @@ mod monitor;
 mod review_renderer;
 mod session_hud;
 mod settings;
+mod tournaments;
+#[cfg(target_os = "linux")]
+mod wayland_overlay;
 
 pub use app::MainApp;

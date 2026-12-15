@@ -28,6 +28,7 @@ pub mod network;
 pub mod session;
 mod setup;
 pub mod state;
+mod tournaments;
 mod ui;
 mod ui_repaint;
 #[cfg(not(feature = "microsoft-store"))]
@@ -62,6 +63,7 @@ pub async fn run(debug_enabled: bool) -> eframe::Result<()> {
     });
 
     mmr::start_mmr_fetch_task(state.clone());
+    tournaments::start(state.clone());
     launch_log::start(&state);
     input::start_input_tasks(state.clone());
     #[cfg(not(feature = "microsoft-store"))]
@@ -112,7 +114,11 @@ pub async fn run(debug_enabled: bool) -> eframe::Result<()> {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             ui::fonts::install_fallbacks(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(ui::MainApp::new(state, hwnd)))
+            #[allow(unused_mut)]
+            let mut app = ui::MainApp::new(state, hwnd);
+            #[cfg(target_os = "linux")]
+            app.start_wayland_overlay();
+            Ok(Box::new(app))
         }),
     );
     match &result {
