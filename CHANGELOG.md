@@ -6,6 +6,10 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+---
+
+## [0.1.68] - 2026-12-15
+
 Version 0.1.67 did not pass the dependency audit. This release includes the changes from that version.
 
 ### Added
