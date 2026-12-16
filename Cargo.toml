@@ -12,7 +12,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 eframe = { version = "0.36.2", features = ["glow"] }
 egui = "0.36.2"
 egui_extras = { version = "0.36.2", features = ["image"] }
-image = { version = "0.25", features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 bcdec_rs = "0.2.1"
 flate2 = "1.1"
 tokio = { version = "1.44.2", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros", "fs"] }
