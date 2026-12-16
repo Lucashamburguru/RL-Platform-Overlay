@@ -204,23 +204,23 @@ pub(super) fn show(
 }
 
 pub(super) fn local_timestamp(ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms)
+    jiff::Timestamp::from_millisecond(ms)
         .map(|date| {
-            date.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
+            date.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
                 .to_string()
         })
-        .unwrap_or_else(|| "—".into())
+        .unwrap_or_else(|_| "—".into())
 }
 
 pub(super) fn local_timestamp_detail(ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms)
+    jiff::Timestamp::from_millisecond(ms)
         .map(|date| {
-            date.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S %:z")
+            date.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S %:z")
                 .to_string()
         })
-        .unwrap_or_else(|| "—".into())
+        .unwrap_or_else(|_| "—".into())
 }
 
 #[cfg(test)]
@@ -296,6 +296,18 @@ pub(super) fn assert_page_layout(name: &str, mut render: impl FnMut(&mut egui::U
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_detail_includes_the_local_offset_and_round_trips() {
+        let detail = local_timestamp_detail(0);
+        assert!(detail.starts_with(&local_timestamp(0)));
+        assert_eq!(
+            jiff::Timestamp::strptime("%Y-%m-%d %H:%M:%S %:z", detail).unwrap(),
+            jiff::Timestamp::UNIX_EPOCH
+        );
+        assert_eq!(local_timestamp(i64::MAX), "—");
+        assert_eq!(local_timestamp_detail(i64::MIN), "—");
+    }
 
     #[test]
     fn cached_order_reuses_indices_and_invalidates_on_source_and_controls() {

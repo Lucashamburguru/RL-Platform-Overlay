@@ -32,13 +32,21 @@ pub(crate) fn install_fallbacks(ctx: &egui::Context) {
     ctx.set_fonts(fallback_definitions(&paths));
 }
 
+fn valid_fallback(bytes: &[u8]) -> bool {
+    use skrifa::raw::TableProvider as _;
+    // egui uses face zero for both standalone fonts and font collections.
+    // A readable directory alone does not guarantee the required tables exist.
+    skrifa::FontRef::from_index(bytes, 0)
+        .is_ok_and(|font| font.head().is_ok() && font.hhea().is_ok() && font.maxp().is_ok())
+}
+
 fn fallback_definitions(paths: &[std::path::PathBuf]) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     for (index, path) in paths.iter().enumerate() {
         if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() <= 32 * 1024 * 1024)
             && let Ok(bytes) = std::fs::read(path)
         {
-            if ab_glyph::FontRef::try_from_slice(&bytes).is_err() {
+            if !valid_fallback(&bytes) {
                 log::warn!("Skipping invalid system fallback font: {}", path.display());
                 continue;
             }
@@ -64,6 +72,13 @@ fn fallback_definitions(paths: &[std::path::PathBuf]) -> egui::FontDefinitions {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn font_directory_without_required_tables_is_rejected() {
+        let empty = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(skrifa::FontRef::from_index(&empty, 0).is_ok());
+        assert!(!super::valid_fallback(&empty));
+    }
+
     #[test]
     fn invalid_font_is_rejected_before_egui_can_panic() {
         let dir = tempfile::tempdir().unwrap();

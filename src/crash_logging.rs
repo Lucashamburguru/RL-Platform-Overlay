@@ -113,7 +113,7 @@ pub fn init(debug_enabled: bool) {
             let thread = std::thread::current();
             let report = format!(
                 "RL Platform Overlay panic report\ntime={}\nversion={}\nos={}\narch={}\npid={}\nthread={}\n{info}\nbacktrace:\n{}\n",
-                chrono::Utc::now().to_rfc3339(), crate::app_version(),
+                jiff::Timestamp::now(), crate::app_version(),
                 std::env::consts::OS, std::env::consts::ARCH, std::process::id(),
                 thread.name().unwrap_or("unnamed"), std::backtrace::Backtrace::force_capture(),
             );

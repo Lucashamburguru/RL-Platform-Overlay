@@ -137,15 +137,12 @@ pub(super) fn show(
                         let mut top = 0.;
                         let mut last = None;
                         for (i, row) in rows.iter().enumerate() {
-                            let date = row.date_key.map(|[y, m, d, ..]| (y, m, d));
+                            let date = row.date_key.map(|start| start.date());
                             if i == 0 || date != last {
                                 last = date;
                                 if top + 24. >= viewport.top() && top <= viewport.bottom() {
                                     let label = date
-                                        .and_then(|(y, m, d)| {
-                                            chrono::NaiveDate::from_ymd_opt(y as i32, m, d)
-                                        })
-                                        .map(|d| d.format("%a, %b %-d  ·  %Y").to_string())
+                                        .map(|d| d.strftime("%a, %b %-d  ·  %Y").to_string())
                                         .unwrap_or_else(|| "Undated".into());
                                     ui.painter().text(
                                         origin + vec2(2., top + 11.),
@@ -393,11 +390,11 @@ fn card(
             },
         );
     }
-    if let Some([_, _, _, h, m, _]) = row.date_key {
+    if let Some(start) = row.date_key {
         p.text(
             inner.right_bottom(),
             Align2::RIGHT_BOTTOM,
-            format!("{h:02}:{m:02}"),
+            start.strftime("%H:%M"),
             FontId::monospace(11.),
             Color::LIGHT_GRAY,
         );

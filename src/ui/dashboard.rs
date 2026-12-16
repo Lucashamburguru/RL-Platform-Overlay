@@ -578,14 +578,13 @@ fn render_player_details(ui: &mut egui::Ui, row: &DashboardPlayerRow) {
                             }
                         });
                     }
-                    let last_seen =
-                        chrono::DateTime::from_timestamp_millis(history.last_seen_unix_ms)
-                            .map(|date| {
-                                date.with_timezone(&chrono::Local)
-                                    .format("%Y-%m-%d %H:%M")
-                                    .to_string()
-                            })
-                            .unwrap_or_else(|| "—".into());
+                    let last_seen = jiff::Timestamp::from_millisecond(history.last_seen_unix_ms)
+                        .map(|date| {
+                            date.to_zoned(jiff::tz::TimeZone::system())
+                                .strftime("%Y-%m-%d %H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|_| "—".into());
                     ui.weak(format!("Last seen {last_seen}"));
                 } else if !row.is_local {
                     ui.weak("No encounter history recorded.");

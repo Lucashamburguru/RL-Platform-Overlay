@@ -1337,7 +1337,7 @@ struct ReplayCacheRow {
     has_local: bool,
     primary: String,
     date: String,
-    date_key: Option<[u32; 6]>,
+    date_key: Option<jiff::civil::DateTime>,
     map: String,
     artwork: Option<usize>,
     score: String,
@@ -1508,9 +1508,9 @@ fn replay_cache_rows(
     rows
 }
 
-fn parsed_replay_date(value: &str) -> Option<chrono::NaiveDateTime> {
-    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(value.trim()) {
-        return Some(date.with_timezone(&chrono::Local).naive_local());
+fn parsed_replay_date(value: &str) -> Option<jiff::civil::DateTime> {
+    if let Ok(date) = value.trim().parse::<jiff::Timestamp>() {
+        return Some(date.to_zoned(jiff::tz::TimeZone::system()).datetime());
     }
     for format in [
         "%Y-%m-%d %H-%M-%S",
@@ -1520,38 +1520,27 @@ fn parsed_replay_date(value: &str) -> Option<chrono::NaiveDateTime> {
         "%Y-%m-%d %H:%M",
         "%Y-%m-%dT%H:%M:%S",
     ] {
-        if let Ok(date) = chrono::NaiveDateTime::parse_from_str(value.trim(), format) {
+        if let Ok(date) = jiff::civil::DateTime::strptime(format, value.trim()) {
             return Some(date);
         }
     }
-    chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
-        .ok()?
-        .and_hms_opt(0, 0, 0)
+    jiff::civil::Date::strptime("%Y-%m-%d", value.trim())
+        .ok()
+        .map(|day| day.at(0, 0, 0, 0))
 }
 
-fn replay_date_key(value: &str) -> Option<[u32; 6]> {
-    use chrono::{Datelike, Timelike};
-    let date = parsed_replay_date(value)?;
-    Some([
-        u32::try_from(date.year()).ok()?,
-        date.month(),
-        date.day(),
-        date.hour(),
-        date.minute(),
-        date.second(),
-    ])
-}
-
-fn display_replay_date(value: &str) -> String {
-    parsed_replay_date(value)
-        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+fn replay_date(value: &str) -> (String, Option<jiff::civil::DateTime>) {
+    let date = parsed_replay_date(value);
+    let display = date
+        .map(|d| d.strftime("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| {
             if value.trim().is_empty() {
                 "—".into()
             } else {
                 value.to_owned()
             }
-        })
+        });
+    (display, date)
 }
 
 fn replay_cache_row(
@@ -1570,14 +1559,14 @@ fn replay_cache_row(
         None => "Upload record only",
     };
     let (map, artwork) = arenas::info(entry.map_or("", |e| &e.map_name));
+    let (date, date_key) = replay_date(entry.map_or("", |e| &e.date));
     let mut row=ReplayCacheRow {
         metadata:entry.cloned(),
         key:format!("file:{}",filename.to_ascii_lowercase()),
         upload_status:"Not recorded",
         filename:filename.to_owned(),filenames:vec![filename.to_owned()],cloud_ids:vec![],has_local,
         primary,
-        date:entry.map(|e| display_replay_date(&e.date)).unwrap_or_else(|| "—".into()),
-        date_key:entry.and_then(|e| replay_date_key(&e.date)),
+        date, date_key,
         map,artwork,
         score:entry.map(score_label).unwrap_or_else(|| "-".into()),
         score_value:entry.and_then(|e| Some((e.team0_score?,e.team1_score?))),
@@ -1931,20 +1920,17 @@ mod tests {
 
     #[test]
     fn replay_dates_validate_and_normalize_without_assuming_naive_timezone() {
+        assert_eq!(replay_date("2026-07-12:03-42-37").0, "2026-07-12 03:42");
         assert_eq!(
-            display_replay_date("2026-07-12:03-42-37"),
-            "2026-07-12 03:42"
+            parsed_replay_date("2026-07-12T03:42:37+02:00"),
+            parsed_replay_date("2026-07-12T01:42:37Z")
         );
-        assert_eq!(
-            replay_date_key("2026-07-12T03:42:37+02:00"),
-            replay_date_key("2026-07-12T01:42:37Z")
-        );
-        assert!(replay_date_key("2026-02-30 12:00").is_none());
-        assert_eq!(
-            display_replay_date("2025-06-23 18-25-33"),
-            "2025-06-23 18:25"
-        );
-        assert_eq!(display_replay_date("unknown"), "unknown");
+        assert!(parsed_replay_date("2026-02-30 12:00").is_none());
+        assert_eq!(replay_date("2024-02-29").0, "2024-02-29 00:00");
+        assert_eq!(replay_date("2026-07-12:03-42").0, "2026-07-12 03:42");
+        assert_eq!(replay_date("2026-07-12T03:42:37").0, "2026-07-12 03:42");
+        assert_eq!(replay_date("2025-06-23 18-25-33").0, "2025-06-23 18:25");
+        assert_eq!(replay_date("unknown").0, "unknown");
     }
 
     #[tokio::test]
@@ -2118,16 +2104,14 @@ mod tests {
         assert_eq!(rows[0].upload_status, "Not recorded");
         assert_eq!(rows[0].map, "FutureArena_P");
         assert_eq!(rows[0].date, "unknown date");
+        assert_eq!(replay_date("2026-09-05:12-48-00").0, "2026-09-05 12:48");
         assert_eq!(
-            display_replay_date("2026-09-05:12-48-00"),
-            "2026-09-05 12:48"
-        );
-        assert_eq!(
-            display_replay_date("2026-09-05T12:48:00Z"),
-            chrono::DateTime::parse_from_rfc3339("2026-09-05T12:48:00Z")
+            replay_date("2026-09-05T12:48:00Z").0,
+            "2026-09-05T12:48:00Z"
+                .parse::<jiff::Timestamp>()
                 .unwrap()
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
+                .to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
                 .to_string()
         );
     }

@@ -1,7 +1,7 @@
 //! Official schedules are independent of player identity and match state.
 use crate::{mmr::MmrError, state::AppState};
 use arc_swap::ArcSwap;
-use chrono::{DateTime, Local, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use std::{
     sync::{
@@ -23,7 +23,7 @@ pub(crate) struct Snapshot {
     pub requested: String,
     pub region: String,
     pub events: Arc<[Event]>,
-    pub updated: Option<DateTime<Local>>,
+    pub updated: Option<Timestamp>,
     pub loading: bool,
     retry_after: Option<Instant>,
     pub error: Option<&'static str>,
@@ -37,7 +37,7 @@ impl Snapshot {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Event {
-    pub start: DateTime<Local>,
+    pub start: Timestamp,
     pub label: String,
 }
 
@@ -63,13 +63,12 @@ struct Tournament {
     team_size: u8,
 }
 
-fn timestamp(value: i64) -> Option<DateTime<Local>> {
-    let utc = if value >= 1_000_000_000_000 {
-        DateTime::<Utc>::from_timestamp_millis(value)
+fn timestamp(value: i64) -> Option<Timestamp> {
+    if value >= 1_000_000_000_000 {
+        Timestamp::from_millisecond(value).ok()
     } else {
-        DateTime::<Utc>::from_timestamp(value, 0)
-    }?;
-    Some(utc.with_timezone(&Local))
+        Timestamp::from_second(value).ok()
+    }
 }
 
 fn parse(body: &str, requested: &str) -> Result<(String, Vec<Event>), &'static str> {
@@ -168,7 +167,7 @@ pub(crate) fn start(state: Arc<AppState>) {
                 Ok((region, events)) => {
                     snapshot.events = events.into();
                     snapshot.region = region;
-                    snapshot.updated = Some(Local::now());
+                    snapshot.updated = Some(Timestamp::now());
                     snapshot.error = None;
                 }
                 Err(reason) => snapshot.error = Some(reason),
@@ -184,7 +183,7 @@ pub(crate) fn start(state: Arc<AppState>) {
 #[cfg(test)]
 impl Snapshot {
     pub fn sample() -> Self {
-        let now = Local::now();
+        let now = Timestamp::now();
         let events = [
             (12, "2v2 Soccar"),
             (27, "2v2 Soccar (2nd Chance)"),
@@ -196,7 +195,7 @@ impl Snapshot {
         ]
         .into_iter()
         .map(|(minutes, label)| Event {
-            start: now + chrono::Duration::minutes(minutes),
+            start: now + jiff::SignedDuration::from_secs(minutes * 60),
             label: label.into(),
         })
         .collect();
@@ -224,7 +223,7 @@ mod tests {
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].label, "2v2 Soccar");
         assert_eq!(events[1].label, "3v3 · Soccar");
-        assert_eq!(events[2].start.timestamp(), 1797376500);
+        assert_eq!(events[2].start.as_second(), 1797376500);
         assert_eq!(events[2].label, "2v2 Soccar (2nd Chance)");
         assert!(parse(body, "EU").is_err());
     }

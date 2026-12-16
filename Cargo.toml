@@ -8,7 +8,7 @@ default = []
 microsoft-store = []
 
 [dependencies]
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+jiff = "0.2.28"
 eframe = { version = "0.36.2", features = ["glow"] }
 egui = "0.36.2"
 egui_extras = { version = "0.36.2", features = ["image"] }
@@ -21,7 +21,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 aes = "0.8"
-ab_glyph = "0.2"
+skrifa = "0.44"
 rdev = "0.5.3"
 arc-swap = "1.7"
 boxcars = "0.13.1"

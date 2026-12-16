@@ -2,8 +2,8 @@ use crate::{
     state::{AppState, Config},
     tournaments::{Event, Snapshot},
 };
-use chrono::{DateTime, Local};
 use eframe::egui::{self, Color32, RichText, Ui};
+use jiff::{Timestamp, civil::Time, tz::TimeZone};
 use std::{sync::atomic::Ordering, time::Duration};
 
 const ACCENT: Color32 = Color32::from_rgb(111, 216, 235);
@@ -24,8 +24,8 @@ const REGIONS: &[(&str, &str)] = &[
     ("SAF", "South Africa"),
 ];
 
-fn clock_time(time: chrono::NaiveTime, twelve_hour: bool) -> String {
-    time.format(if twelve_hour { "%-I:%M %p" } else { "%H:%M" })
+fn clock_time(time: Time, twelve_hour: bool) -> String {
+    time.strftime(if twelve_hour { "%-I:%M %p" } else { "%H:%M" })
         .to_string()
 }
 
@@ -57,8 +57,9 @@ pub(super) fn render(ui: &mut Ui, state: &AppState, config: &mut Config, changed
             .selectable_value(clock, false, "24-hour (14:30)")
             .changed();
     });
-    let local_time =
-        |time: DateTime<Local>| clock_time(time.time(), config.tournament_12_hour_clock);
+    let zone = TimeZone::system();
+    let local_time = |time: Timestamp| time.to_zoned(zone.clone()).datetime();
+    let clock = |time: Time| clock_time(time, config.tournament_12_hour_clock);
     ui.horizontal_wrapped(|ui| {
         ui.label("Schedule region");
         let region = &mut config.tournament_region;
@@ -90,7 +91,11 @@ pub(super) fn render(ui: &mut Ui, state: &AppState, config: &mut Config, changed
         {
             ui.colored_label(
                 MUTED,
-                format!("{} · Updated {}", data.region, local_time(time)),
+                format!(
+                    "{} · Updated {}",
+                    data.region,
+                    clock(local_time(time).time())
+                ),
             );
         }
     });
@@ -118,12 +123,13 @@ pub(super) fn render(ui: &mut Ui, state: &AppState, config: &mut Config, changed
         }
         ui.label("Showing the last available schedule. Reminders are paused.");
     }
-    let now = Local::now();
+    let now = Timestamp::now();
     let mut upcoming = data.events.iter().filter(|event| event.start > now);
     let Some(first) = upcoming.next() else {
         ui.label("No upcoming tournaments are scheduled for this region.");
         return;
     };
+    let next_start = local_time(first.start);
     egui::Frame::new()
         .fill(Color32::from_rgb(23, 42, 56))
         .inner_margin(14.0)
@@ -136,8 +142,8 @@ pub(super) fn render(ui: &mut Ui, state: &AppState, config: &mut Config, changed
                     MUTED,
                     format!(
                         "{} · {}",
-                        first.start.format("%a, %b %-d"),
-                        local_time(first.start)
+                        next_start.strftime("%a, %b %-d"),
+                        clock(next_start.time())
                     ),
                 );
             });
@@ -152,19 +158,16 @@ pub(super) fn render(ui: &mut Ui, state: &AppState, config: &mut Config, changed
         });
     let mut day = None;
     for event in upcoming {
-        let date = event.start.date_naive();
+        let start = local_time(event.start);
+        let date = start.date();
         if day != Some(date) {
             day = Some(date);
             ui.add_space(12.0);
-            ui.strong(date.format("%A, %B %-d").to_string());
+            ui.strong(date.strftime("%A, %B %-d").to_string());
             ui.separator();
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(local_time(event.start))
-                    .color(ACCENT)
-                    .monospace(),
-            );
+            ui.label(RichText::new(clock(start.time())).color(ACCENT).monospace());
             ui.add_space(10.0);
             ui.strong(&event.label);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -174,12 +177,12 @@ pub(super) fn render(ui: &mut Ui, state: &AppState, config: &mut Config, changed
     }
 }
 
-fn remaining(event: &Event, now: DateTime<Local>) -> i64 {
-    event.start.timestamp() - now.timestamp()
+fn remaining(event: &Event, now: Timestamp) -> i64 {
+    event.start.as_second() - now.as_second()
 }
 
 // The same time window drives both renderers so a backend switch cannot restart a notice.
-fn due<'a>(data: &'a Snapshot, region: &str, now: DateTime<Local>) -> Option<(i64, &'a str)> {
+fn due<'a>(data: &'a Snapshot, region: &str, now: Timestamp) -> Option<(i64, &'a str)> {
     if data.requested != region || data.error.is_some() {
         return None;
     }
@@ -201,7 +204,7 @@ pub(super) fn reminder(ctx: &egui::Context, state: &AppState) {
         return;
     }
     let data = state.tournaments.snapshot.load();
-    let Some((minutes, label)) = due(&data, &config.tournament_region, Local::now()) else {
+    let Some((minutes, label)) = due(&data, &config.tournament_region, Timestamp::now()) else {
         return;
     };
     egui::Area::new("tournament_reminder".into())
@@ -231,7 +234,7 @@ mod tests {
     fn reminder_windows_follow_event_start_and_ignore_old_region_or_failed_refresh() {
         let mut data = Snapshot::sample();
         let start = data.events[0].start;
-        let at = |seconds| start - chrono::Duration::seconds(seconds);
+        let at = |seconds| start - jiff::SignedDuration::from_secs(seconds);
         for minutes in [5, 15] {
             let seconds = minutes * 60;
             assert_eq!(due(&data, "", at(seconds + 1)), None);
@@ -249,6 +252,22 @@ mod tests {
     }
 
     #[test]
+    fn reminders_use_elapsed_time_across_both_daylight_saving_transitions() {
+        let mut data = Snapshot::default();
+        for (now, start) in [
+            ("2026-03-08T01:55:00-08:00", "2026-03-08T03:10:00-07:00"),
+            ("2026-11-01T01:55:00-07:00", "2026-11-01T01:10:00-08:00"),
+        ] {
+            data.events = [Event {
+                start: start.parse().unwrap(),
+                label: "Soccar".into(),
+            }]
+            .into();
+            assert_eq!(due(&data, "", now.parse().unwrap()), Some((15, "Soccar")));
+        }
+    }
+
+    #[test]
     fn clock_formats_midnight_noon_and_afternoon() {
         for (hour, twelve, military) in [
             (0, "12:05 AM", "00:05"),
@@ -256,7 +275,7 @@ mod tests {
             (12, "12:05 PM", "12:05"),
             (17, "5:05 PM", "17:05"),
         ] {
-            let time = chrono::NaiveTime::from_hms_opt(hour, 5, 0).unwrap();
+            let time = Time::new(hour, 5, 0, 0).unwrap();
             assert_eq!(clock_time(time, true), twelve);
             assert_eq!(clock_time(time, false), military);
         }

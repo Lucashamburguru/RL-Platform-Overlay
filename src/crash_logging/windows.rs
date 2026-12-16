@@ -45,7 +45,7 @@ pub(super) fn install(directory: &Path) -> io::Result<()> {
             crate::app_version(),
             std::env::consts::ARCH,
             std::process::id(),
-            chrono::Utc::now().to_rfc3339()
+            jiff::Timestamp::now()
         ),
         // SAFETY: GetTickCount64 has no arguments or preconditions.
         started_tick: unsafe { GetTickCount64() },
