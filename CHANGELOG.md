@@ -6,6 +6,20 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+Version 0.1.67 did not pass the dependency audit. This release includes the changes from that version.
+
+### Added
+
+- **Tournaments** shows local start times. You can select a region and set HUD reminders.
+- **Replay viewer** shows player stats and boost. Select **Pop out** to move playback to a separate window.
+- The HUD can appear above a full-screen game on Linux if the Wayland compositor supports layer-shell.
+
+### Fixed
+
+- The app uses updated libraries for signature checks, database access, JSON data, and URLs. These updates correct six reported security problems.
+- The replay viewer shows cars in Blade Ball matches on Vent.
+- The lobby HUD and dashboard show **Rank lookup failed** when a rank request fails.
+
 ---
 
 ## [0.1.67] - 2026-12-15
