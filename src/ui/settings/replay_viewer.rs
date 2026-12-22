@@ -38,6 +38,8 @@ struct Controls {
     speed: f32,
     stats: bool,
     names: bool,
+    boost_meters: bool,
+    show_demos: bool,
     guides: bool,
     trail: bool,
     orbit: bool,
@@ -56,6 +58,8 @@ impl Default for Controls {
             speed: 1.,
             stats: true,
             names: true,
+            boost_meters: true,
+            show_demos: true,
             guides: false,
             trail: true,
             orbit: false,
@@ -139,6 +143,8 @@ pub(super) fn preview(ui: &mut egui::Ui, folder: &str, filename: &str) {
                 &Controls {
                     time,
                     names: false,
+                    boost_meters: false,
+                    show_demos: false,
                     ..Default::default()
                 },
                 clip,
@@ -578,10 +584,12 @@ mod tests {
             forward: [1., 0., 0.],
             up: [0., 0., 1.],
             ball: false,
+            boost: None,
             name: Arc::default(),
             team: None,
         };
         let clip = Clip {
+            markers: vec![],
             court: clip::Court::Soccer,
             goals: vec![],
             players: vec![],
@@ -632,6 +640,7 @@ mod tests {
         use crate::ui::dashboard::ReplayBoard;
         let ctx = egui::Context::default();
         let clip = Clip {
+            markers: vec![],
             court: clip::Court::Soccer,
             frames: vec![
                 Sample {
@@ -698,6 +707,7 @@ mod tests {
             ..Default::default()
         });
         let clip = Clip {
+            markers: vec![],
             court: clip::Court::Soccer,
             frames: [0., 120.]
                 .map(|time| Sample {
@@ -849,6 +859,7 @@ mod tests {
                 serial: i,
                 player: Some(i),
                 ball: i == 4,
+                boost: [Some(78), Some(35), Some(63), None, None][i],
                 position: if hoops {
                     [position[0] * 0.8, position[1] * 0.75, position[2]]
                 } else {
@@ -875,13 +886,25 @@ mod tests {
                     goals: u32::from(i == 0),
                     shots: 2,
                     saves: 1,
-                    boost: [Some(78), Some(35), Some(63), None][i],
+                    boost: b.boost,
                     ..Default::default()
                 })
                 .collect(),
             ..Default::default()
         });
         let clip = Clip {
+            markers: vec![
+                clip::Marker {
+                    time: 97.4,
+                    position: [-1650., 1200., 30.],
+                    respawn: false,
+                },
+                clip::Marker {
+                    time: 97.7,
+                    position: bodies[0].position,
+                    respawn: true,
+                },
+            ],
             court,
             frames: vec![
                 Sample {

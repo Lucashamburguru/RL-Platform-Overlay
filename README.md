@@ -156,7 +156,11 @@ every five minutes while the tab is open or reminders are enabled. Use
 
   Switch between **Top down** and **3D orbit**. Drag to rotate the 3D view.
   Use the **Full field** menu to follow the ball or a player. **View options**
-  contains zoom, height guides, the ball trail, names and camera reset.
+  lets you toggle **Boost meters** and **Demolitions and respawns** separately.
+  Each meter shows the recorded boost above a car. No meter means there is no
+  reading. A red **DEMO** marks the demolition location. A green **RESPAWN**
+  marks where the same player returns in a new car within 10 seconds.
+  Other options include zoom, height guides, the ball trail, names and camera reset.
   **Keep ball in view** frames both the selected player and the ball. If the car
   disappears, the camera follows the ball until the player returns.
   Drag the timeline to pause and seek. The outer transport buttons step one

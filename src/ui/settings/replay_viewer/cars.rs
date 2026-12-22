@@ -411,6 +411,7 @@ fn viewer_car_lineup() {
                     player: Some(i),
                     team: None,
                     ball: false,
+                    boost: None,
                     name: Default::default(),
                 };
                 let color = if i % 2 == 0 {

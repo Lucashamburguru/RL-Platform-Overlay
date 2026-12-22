@@ -64,10 +64,14 @@ or destination stops the batch. Retry state is local to the running app.
 
 The viewer decodes replay data on its background thread. Each frame references
 an immutable scoreboard built from recorded team, player and boost updates.
-Unchanged frames share the same scoreboard. The library and the optional
-deferred replay viewport share one viewer in egui context data. Only its
-current host advances playback. The root registers the detached window
-independently of the active settings tab. Closing the window docks the viewer
+Unchanged frames share the same scoreboard. The follow camera links recreated
+player records by account within the replay. When an ID is missing, it falls
+back to matching full names on compatible teams during non-overlapping intervals.
+The dropdown numbers matching labels so simultaneous namesakes remain selectable.
+
+The library and the optional deferred replay viewport share one viewer in egui
+context data. Only its current host advances playback. The root registers the
+detached window independently of the active settings tab. Closing the window docks the viewer
 and preserves the camera and playhead. The integrated roster and optional
 **Dashboard** use the latest recorded frame at or before the playback time.
 A docked viewer stops supplying the dashboard when its library page is hidden. This leaves the live dashboard

@@ -273,6 +273,8 @@ impl Controls {
                 });
             ui.menu_button("View options", |ui| {
                 ui.checkbox(&mut self.names, "Player names");
+                ui.checkbox(&mut self.boost_meters, "Boost meters");
+                ui.checkbox(&mut self.show_demos, "Demolitions and respawns");
                 ui.checkbox(&mut self.trail, "Ball trail");
                 if matches!(self.focus, Focus::Player(_)) {
                     ui.checkbox(&mut self.include_ball, "Keep ball in view");

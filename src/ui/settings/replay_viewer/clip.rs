@@ -1,6 +1,6 @@
 //! Read-only reconstruction of a replay's replicated actors. No live game state.
 use crate::ui::dashboard::{ReplayBoard, ReplayPlayer};
-use boxcars::{ActorId, Attribute, ParserBuilder, Vector3f};
+use boxcars::{ActorId, Attribute, ParserBuilder, RemoteId, UniqueId, Vector3f};
 use std::{collections::HashMap, io::Read, path::Path, sync::Arc};
 
 const BLADE_CAR: &str = "GameInfo_BladeBall.GameInfo.GameInfo_BladeBall:Archetype.CarArchetype";
@@ -20,6 +20,7 @@ pub(super) struct Clip {
     pub court: Court,
     pub frames: Vec<Sample>,
     pub goals: Vec<Goal>,
+    pub markers: Vec<Marker>,
     pub players: Vec<(usize, String)>,
 }
 
@@ -41,11 +42,198 @@ pub(super) struct Body {
     pub serial: usize,
     pub player: Option<usize>,
     pub ball: bool,
+    pub boost: Option<u8>,
     pub position: [f32; 3],
     pub forward: [f32; 3],
     pub up: [f32; 3],
     pub name: Arc<str>,
     pub team: Option<u8>,
+}
+
+pub(super) struct Marker {
+    pub time: f32,
+    pub position: [f32; 3],
+    pub respawn: bool,
+}
+
+// Resolve returns after follow_targets has linked recreated player records.
+// A new car alone could just be a kickoff reset.
+fn car_markers(frames: &mut [Sample], demos: &[(usize, usize)]) -> Vec<Marker> {
+    let mut markers = Vec::new();
+    let mut pending = HashMap::new();
+    let mut events = demos.iter().peekable();
+    let mut seen = std::collections::HashSet::new();
+    if demos.is_empty() {
+        return markers;
+    }
+    let mut previous: Option<&Sample> = None;
+    for (index, frame) in frames.iter_mut().enumerate() {
+        while let Some(&(_, serial)) = events.next_if(|(i, _)| *i == index) {
+            if let Some(car) = frame.bodies.iter().find(|b| b.serial == serial && !b.ball)
+                && seen.insert(serial)
+            {
+                // The demolition packet often clears the owner in this same frame.
+                // Recover it only from the identical car in the preceding sample.
+                let prior = previous.and_then(|f| f.bodies.iter().find(|b| b.serial == serial));
+                let owner = car.player.or_else(|| prior?.player);
+                // Snapshots can introduce already wrecked, unowned cars.
+                if prior.is_some() || owner.is_some() {
+                    markers.push(Marker {
+                        time: frame.time,
+                        position: car.position,
+                        respawn: false,
+                    });
+                }
+                if let Some(player) = owner {
+                    pending.insert(player, (serial, frame.time));
+                }
+            }
+        }
+        // The destroyed car can stay replicated long after its replacement spawns.
+        frame.bodies.retain(|b| !seen.contains(&b.serial));
+        previous = Some(frame);
+        if pending.is_empty() {
+            continue;
+        }
+        // Bound the association so a late reconnect cannot trigger a respawn.
+        pending.retain(|_, (_, time)| frame.time - *time <= 10.);
+        for car in &frame.bodies {
+            if !car.ball
+                && let Some(player) = car.player
+                && let Some(&(old, time)) = pending.get(&player)
+                && car.serial > old
+                && frame.time > time
+            {
+                markers.push(Marker {
+                    time: frame.time,
+                    position: car.position,
+                    respawn: true,
+                });
+                pending.remove(&player);
+            }
+        }
+    }
+    markers
+}
+
+fn has_account(remote: &RemoteId) -> bool {
+    match remote {
+        RemoteId::Steam(id) | RemoteId::Xbox(id) | RemoteId::QQ(id) => *id != 0,
+        RemoteId::PlayStation(id) => id.online_id != 0,
+        RemoteId::PsyNet(id) => id.online_id != 0,
+        RemoteId::Switch(id) => id.online_id != 0,
+        RemoteId::Epic(id) => !id.is_empty() && id.bytes().any(|b| b != b'0'),
+        _ => false,
+    }
+}
+
+struct Track<'a> {
+    serial: usize,
+    account: Option<&'a UniqueId>,
+    name: Arc<str>,
+    team: Option<u8>,
+    first: usize,
+    last: usize,
+}
+
+// Player replication records can be recreated mid-match. Resolve them after
+// decoding so a late name, team or account update also covers earlier frames.
+fn follow_targets(
+    frames: &mut [Sample],
+    identities: &HashMap<usize, Box<UniqueId>>,
+    blade_ball: bool,
+) -> Vec<(usize, String)> {
+    let mut tracks = HashMap::new();
+    for (index, frame) in frames.iter().enumerate() {
+        for body in &frame.bodies {
+            let Some(serial) = body.player.filter(|_| !body.ball) else {
+                continue;
+            };
+            let track = tracks.entry(serial).or_insert_with(|| Track {
+                serial,
+                account: identities.get(&serial).map(Box::as_ref),
+                name: body.name.clone(),
+                team: body.team,
+                first: index,
+                last: index,
+            });
+            track.last = index;
+            if track.name.is_empty() && !body.name.is_empty() {
+                track.name = body.name.clone();
+            }
+            track.team = track.team.or(body.team);
+        }
+    }
+    let mut tracks: Vec<_> = tracks.into_values().collect();
+    tracks.sort_unstable_by_key(|t| (t.first, t.serial));
+    let mut targets: Vec<Track<'_>> = Vec::new();
+    let mut aliases = HashMap::new();
+    for track in tracks {
+        // Never collapse simultaneous namesakes or distinct known accounts by name.
+        let exact = track
+            .account
+            .and_then(|id| targets.iter().position(|t| t.account == Some(id)));
+        let matched = exact.or_else(|| {
+            targets.iter().rposition(|t| {
+                (t.account.is_none() || track.account.is_none())
+                    && t.last < track.first
+                    && !track.name.is_empty()
+                    && t.name == track.name
+                    && (blade_ball
+                        || t.team.is_none()
+                        || track.team.is_none()
+                        || t.team == track.team)
+            })
+        });
+        if let Some(index) = matched {
+            let target = &mut targets[index];
+            aliases.insert(track.serial, target.serial);
+            target.last = target.last.max(track.last);
+            target.account = target.account.or(track.account);
+            target.team = target.team.or(track.team);
+            if target.name.is_empty() {
+                target.name = track.name;
+            }
+        } else if targets.len() < 64 && (!track.name.is_empty() || track.account.is_some()) {
+            targets.push(track);
+        }
+    }
+    if !aliases.is_empty() {
+        for body in frames.iter_mut().flat_map(|frame| &mut frame.bodies) {
+            if let Some(&target) = body.player.and_then(|id| aliases.get(&id)) {
+                body.player = Some(target);
+            }
+        }
+    }
+    let mut labels = HashMap::new();
+    let mut players = Vec::new();
+    for target in targets {
+        let side = match target.team {
+            _ if blade_ball => "Player",
+            Some(0) => "Blue",
+            Some(1) => "Orange",
+            _ => "Player",
+        };
+        let name: String = target
+            .name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(22)
+            .collect();
+        if name.is_empty() {
+            continue;
+        }
+        let count = labels.entry((side, name.clone())).or_insert(0);
+        *count += 1;
+        let label = if *count == 1 {
+            format!("{side} · {name}")
+        } else {
+            format!("{side} #{count} · {name}")
+        };
+        players.push((target.serial, label));
+    }
+    players
 }
 
 #[derive(Default)]
@@ -78,16 +266,7 @@ fn boost_percent(raw: u8) -> u8 {
     ((u16::from(raw) * 100 + 127) / 255) as u8
 }
 
-// Read the player replication actors directly. Cars can disappear during a
-// demolition, and more than one player can have the same display name.
-fn scoreboard(
-    actors: &HashMap<ActorId, Actor>,
-    scores: [u32; 2],
-    seconds: Option<u32>,
-    overtime: bool,
-    blade_ball: bool,
-) -> ReplayBoard {
-    let mut players = Vec::new();
+fn player_boosts(actors: &HashMap<ActorId, Actor>) -> HashMap<ActorId, u8> {
     let mut boosts = HashMap::new();
     for component in actors.values() {
         if let Some(boost) = component.boost
@@ -97,6 +276,20 @@ fn scoreboard(
             boosts.insert(player, boost);
         }
     }
+    boosts
+}
+
+// Read the player replication actors directly. Cars can disappear during a
+// demolition, and more than one player can have the same display name.
+fn scoreboard(
+    actors: &HashMap<ActorId, Actor>,
+    boosts: &HashMap<ActorId, u8>,
+    scores: [u32; 2],
+    seconds: Option<u32>,
+    overtime: bool,
+    blade_ball: bool,
+) -> ReplayBoard {
+    let mut players = Vec::new();
     for (&id, actor) in actors {
         if actor.name.is_empty() {
             continue;
@@ -176,7 +369,9 @@ impl Clip {
         let mut frames = Vec::new();
         let mut actors = HashMap::<ActorId, Actor>::new();
         let mut serial = 0;
-        let mut players = std::collections::BTreeMap::new();
+        let mut identities = HashMap::new();
+        let mut demos = Vec::new();
+        let mut victims = Vec::new();
         let mut samples = 0;
         let object = |id: boxcars::ObjectId| {
             replay
@@ -225,6 +420,7 @@ impl Clip {
                         serial,
                         player: None,
                         ball,
+                        boost: None,
                         position: [0.; 3],
                         forward: [1., 0., 0.],
                         up: [0., 0., 1.],
@@ -291,6 +487,11 @@ impl Clip {
                     ("TAGame.CarComponent_Boost_TA:ReplicatedBoostAmount", Attribute::Byte(b)) => {
                         actor.boost = Some(boost_percent(b))
                     }
+                    (_, Attribute::Demolish(d)) if d.victim_flag => victims.push(d.victim),
+                    (_, Attribute::DemolishFx(d)) if d.victim_flag => victims.push(d.victim),
+                    (_, Attribute::DemolishExtended(d)) if d.victim.active => {
+                        victims.push(d.victim.actor)
+                    }
                     (_, Attribute::RigidBody(rb)) => {
                         let Some(body) = actor.body.as_mut() else {
                             continue;
@@ -321,12 +522,23 @@ impl Clip {
                     ("Engine.PlayerReplicationInfo:Team", Attribute::ActiveActor(link)) => {
                         actor.team = link.active.then_some(link.actor)
                     }
+                    ("Engine.PlayerReplicationInfo:UniqueId", Attribute::UniqueId(id)) => {
+                        if has_account(&id.remote_id) {
+                            identities.insert(actor.serial, id);
+                        }
+                    }
                     ("Engine.PlayerReplicationInfo:PlayerName", Attribute::String(name)) => {
                         actor.name = name.into()
                     }
                     _ => {}
                 }
             }
+            for id in victims.drain(..) {
+                if let Some(car) = actors.get(&id) {
+                    demos.push((frames.len(), car.serial));
+                }
+            }
+            let boosts = player_boosts(&actors);
             let mut bodies = Vec::new();
             for actor in actors.values().filter(|a| a.located) {
                 let Some(mut body) = actor.body.clone() else {
@@ -334,30 +546,13 @@ impl Clip {
                 };
                 if let Some(player) = actor.player.and_then(|id| actors.get(&id)) {
                     body.player = Some(player.serial);
+                    body.boost = actor.player.and_then(|id| boosts.get(&id).copied());
                     body.name = player.name.clone();
                     body.team = player
                         .team
                         .and_then(|id| actors.get(&id))
                         .and_then(|team| team.side);
                     body.style = player.style(body.team);
-                    if !body.ball && !body.name.is_empty() && players.len() < 64 {
-                        players.entry(player.serial).or_insert_with(|| {
-                            let side = match body.team {
-                                _ if blade_ball => "Player",
-                                Some(0) => "Blue",
-                                Some(1) => "Orange",
-                                _ => "Player",
-                            };
-                            format!(
-                                "{side} · {}",
-                                body.name
-                                    .chars()
-                                    .filter(|c| !c.is_control())
-                                    .take(22)
-                                    .collect::<String>()
-                            )
-                        });
-                    }
                 }
                 samples += 1;
                 if samples > 1_000_000 || bodies.len() >= 64 {
@@ -366,7 +561,7 @@ impl Clip {
                 bodies.push(body);
             }
             bodies.sort_unstable_by_key(|b| b.serial);
-            let next = scoreboard(&actors, scores, seconds, overtime, blade_ball);
+            let next = scoreboard(&actors, &boosts, scores, seconds, overtime, blade_ball);
             if next.players.len() > 64 {
                 return Err("Too many players for replay playback.".into());
             }
@@ -398,11 +593,14 @@ impl Clip {
                 })
             })
             .collect();
+        let players = follow_targets(&mut frames, &identities, blade_ball);
+        let markers = car_markers(&mut frames, &demos);
         Ok(Self {
             court,
+            markers,
             frames,
             goals,
-            players: players.into_iter().collect(),
+            players,
         })
     }
 
@@ -507,6 +705,122 @@ mod tests {
         assert!(!super::is_hoops("", &[]));
     }
     use super::*;
+
+    fn camera_sample(players: &[(usize, &str, Option<u8>)]) -> Sample {
+        Sample {
+            time: 0.,
+            board: Arc::default(),
+            bodies: players
+                .iter()
+                .map(|&(id, name, team)| Body {
+                    serial: id + 100,
+                    player: Some(id),
+                    name: name.into(),
+                    team,
+                    ball: false,
+                    boost: None,
+                    style: Default::default(),
+                    position: [0.; 3],
+                    forward: [1., 0., 0.],
+                    up: [0., 0., 1.],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn demolition_tracks_the_victim_once_and_waits_for_a_new_car() {
+        let sample = |time, player, serial| {
+            let mut frame = camera_sample(&[(player, "Sam", Some(0))]);
+            frame.time = time;
+            frame.bodies[0].serial = serial;
+            frame.bodies[0].position[0] = time * 100.;
+            frame
+        };
+        let mut frames = [
+            sample(0., 1, 4),
+            sample(1., 1, 5), // Kickoff reset
+            sample(2., 1, 5),
+            sample(2.1, 1, 5),
+            sample(3., 2, 6),
+            sample(5., 1, 7),
+            sample(6., 1, 7),
+        ];
+        assert!(car_markers(&mut frames, &[]).is_empty());
+        let mut snapshot = [sample(0., 1, 4), sample(1., 1, 6)];
+        snapshot[1].bodies[0].player = None;
+        assert!(car_markers(&mut snapshot, &[(1, 6)]).is_empty());
+        assert!(snapshot[1].bodies.is_empty());
+        frames[2].bodies[0].player = None;
+        let demos = [(2, 5), (2, 5), (3, 5), (4, 999)];
+        let mut late = [sample(1., 1, 5), sample(20., 1, 7)];
+        assert_eq!(car_markers(&mut late, &[(0, 5)]).len(), 1);
+        let markers = car_markers(&mut frames, &demos);
+        assert!(frames[2].bodies.is_empty() && frames[3].bodies.is_empty());
+        assert_eq!(markers.len(), 2);
+        assert!(!markers[0].respawn);
+        assert_eq!(markers[0].position[0], 200.);
+        assert!(markers[1].respawn);
+        assert_eq!(markers[1].time, 5.);
+        assert_eq!(markers[1].position[0], 500.);
+    }
+
+    #[test]
+    fn follow_targets_keep_the_camera_on_recreated_players() {
+        let mut frames = [
+            camera_sample(&[(1, "Sam", None)]),
+            camera_sample(&[(1, "Sam", Some(0))]),
+            camera_sample(&[]),
+            camera_sample(&[(7, "Sam", Some(0))]),
+            camera_sample(&[(9, "Sam", Some(1))]),
+        ];
+        let players = follow_targets(&mut frames, &HashMap::new(), false);
+        assert_eq!(
+            players,
+            [(1, "Blue · Sam".into()), (9, "Orange · Sam".into())]
+        );
+        assert_eq!(frames[3].bodies[0].player, Some(1));
+        assert_eq!(frames[3].bodies[0].serial, 107);
+        assert_eq!(frames[4].bodies[0].player, Some(9));
+    }
+
+    #[test]
+    fn follow_targets_keep_simultaneous_namesakes_distinct_without_accounts() {
+        let mut frames = [camera_sample(&[(2, "Sam", Some(0)), (1, "Sam", Some(1))])];
+        let players = follow_targets(&mut frames, &HashMap::new(), true);
+        assert_eq!(
+            players,
+            [(1, "Player · Sam".into()), (2, "Player #2 · Sam".into())]
+        );
+        assert_eq!(frames[0].bodies[0].player, Some(2));
+        assert_eq!(frames[0].bodies[1].player, Some(1));
+    }
+
+    #[test]
+    fn follow_targets_prefer_accounts_over_display_names() {
+        let account = |id| {
+            Box::new(UniqueId {
+                system_id: 1,
+                remote_id: RemoteId::Steam(id),
+                local_id: 0,
+            })
+        };
+        let ids = HashMap::from([(1, account(10)), (2, account(20)), (3, account(10))]);
+        let mut frames = [
+            camera_sample(&[(1, "Sam", Some(0))]),
+            camera_sample(&[(2, "Sam", Some(0))]),
+            camera_sample(&[(3, "New name", Some(0))]),
+        ];
+        let players = follow_targets(&mut frames, &ids, false);
+        assert_eq!(
+            players,
+            [(1, "Blue · Sam".into()), (2, "Blue #2 · Sam".into())]
+        );
+        assert_eq!(frames[2].bodies[0].player, Some(1));
+        assert!(!has_account(&RemoteId::Steam(0)));
+        assert!(!has_account(&RemoteId::SplitScreen(0)));
+    }
+
     #[test]
     fn viewer_scoreboard_tracks_players_across_demolitions() {
         let mut actors = HashMap::from([
@@ -554,12 +868,26 @@ mod tests {
                 },
             ),
         ]);
-        let board = scoreboard(&actors, [0, 1], Some(240), false, false);
+        let board = scoreboard(
+            &actors,
+            &player_boosts(&actors),
+            [0, 1],
+            Some(240),
+            false,
+            false,
+        );
         assert_eq!(board.players.len(), 2);
         assert_eq!(board.players[0].boost, Some(50));
         assert_eq!(board.players[1].boost, None);
         actors.remove(&ActorId(4));
-        let after = scoreboard(&actors, [0, 1], Some(239), false, false);
+        let after = scoreboard(
+            &actors,
+            &player_boosts(&actors),
+            [0, 1],
+            Some(239),
+            false,
+            false,
+        );
         assert_eq!(after.players[0].boost, None);
         assert_eq!(after.players[0].goals, 1);
         assert_eq!(after.players[0].score, 120);
@@ -606,6 +934,16 @@ mod tests {
         let path = std::env::var_os("RL_VIEWER_TEST_FILE").expect("set RL_VIEWER_TEST_FILE");
         let clip = Clip::load(Path::new(&path)).unwrap();
         assert!(!clip.players.is_empty());
+        eprintln!(
+            "Car indicators: {} demos, {} respawns, {} samples with boost",
+            clip.markers.iter().filter(|m| !m.respawn).count(),
+            clip.markers.iter().filter(|m| m.respawn).count(),
+            clip.frames
+                .iter()
+                .flat_map(|f| &f.bodies)
+                .filter(|b| b.boost.is_some())
+                .count()
+        );
         super::super::field::check_motion(&clip, clip.frames.iter().map(|f| f.time));
         let current = clip.board_at(clip.duration() * 0.45);
         eprintln!(

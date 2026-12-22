@@ -29,6 +29,24 @@ pub(super) fn tracked_position(clip: &Clip, body: &Body, time: f32) -> [f32; 3] 
     center
 }
 
+fn place_label(labels: &mut Vec<Rect>, rect: Rect, pos: Pos2, gap: f32, size: egui::Vec2) -> Rect {
+    let half = size.x * 0.5;
+    let x = pos.x.max(rect.left() + half).min(rect.right() - half);
+    let mut label = Rect::from_center_size(egui::pos2(x, pos.y - gap - size.y * 0.5), size);
+    for _ in 0..4 {
+        if label.top() < rect.top() {
+            label = label.translate(vec2(0., pos.y + gap - label.top()));
+        }
+        if !labels.iter().any(|prior| prior.intersects(label)) {
+            break;
+        }
+        let dir = if label.center().y > pos.y { 1. } else { -1. };
+        label = label.translate(vec2(0., dir * (size.y + 1.)));
+    }
+    labels.push(label);
+    label
+}
+
 pub(super) fn paint(p: &Painter, rect: Rect, controls: &Controls, clip: &Clip) {
     let mut bodies = clip.at(controls.time);
     let orbit = controls.orbit;
@@ -178,34 +196,77 @@ pub(super) fn paint(p: &Painter, rect: Rect, controls: &Controls, clip: &Clip) {
             let (offset, depth) = view(v);
             (rect.center() + (offset - center) * scale, depth)
         });
-        if controls.names && !body.name.is_empty() {
+        let boost = body.boost.filter(|_| controls.boost_meters);
+        let name = (controls.names && !body.name.is_empty()).then(|| {
             let text: String = body
                 .name
                 .chars()
                 .filter(|c| !c.is_control())
                 .take(18)
                 .collect();
-            let galley = p.layout_no_wrap(text, egui::FontId::proportional(11.), color);
-            let mut label = Rect::from_center_size(
-                pos - vec2(0., car_size * 1.75 + 10.),
-                galley.size() + vec2(8., 4.),
-            );
-            for _ in 0..4 {
-                if !labels.iter().any(|prior| prior.intersects(label)) {
-                    break;
+            p.layout_no_wrap(text, egui::FontId::proportional(11.), color)
+        });
+        if name.is_some() || boost.is_some() {
+            let mut size = name.as_ref().map_or(vec2(0., 0.), |g| g.size()) + vec2(8., 4.);
+            if boost.is_some() {
+                size.x = size.x.max(44.);
+                size.y += 6.;
+            }
+            let label = place_label(&mut labels, rect, pos, car_size * 1.75 + 4., size);
+            p.rect_filled(label, 4., Color::from_black_alpha(210));
+            if let Some(name) = name {
+                p.galley(
+                    egui::pos2(label.center().x - name.size().x * 0.5, label.top() + 2.),
+                    name,
+                    color,
+                );
+            }
+            if let Some(amount) = boost {
+                let mut bar = Rect::from_min_size(
+                    label.left_bottom() + vec2(4., -7.),
+                    vec2(label.width() - 8., 4.),
+                );
+                p.rect_filled(bar, 2., Color::from_rgb(62, 71, 87));
+                if amount > 0 {
+                    bar.set_width(bar.width() * f32::from(amount.min(100)) / 100.);
+                    p.rect_filled(bar, 2., color);
                 }
-                label = label.translate(vec2(0., -label.height() - 1.));
             }
-            if label.top() < rect.top() {
-                label = label.translate(vec2(0., pos.y + car_size * 1.75 + 4. - label.top()));
+        }
+    }
+    if controls.show_demos {
+        let start = clip
+            .markers
+            .partition_point(|m| m.time <= controls.time - 1.4);
+        for marker in clip.markers[start..]
+            .iter()
+            .take_while(|m| m.time <= controls.time)
+            .take(64)
+        {
+            let pos = at(marker.position);
+            if !rect.contains(pos) {
+                continue;
             }
-            label = label.translate(vec2(
-                (rect.left() - label.left()).max(0.) - (label.right() - rect.right()).max(0.),
-                0.,
-            ));
-            labels.push(label);
-            p.rect_filled(label, 4., Color::from_black_alpha(195));
-            p.galley(label.min + vec2(4., 2.), galley, color);
+            let age = (controls.time - marker.time) / 1.4;
+            let fade = ((1. - age) * 3.).clamp(0., 1.);
+            let (text, tint) = if marker.respawn {
+                ("RESPAWN", Color::from_rgb(92, 241, 195))
+            } else {
+                ("DEMO", Color::from_rgb(255, 117, 89))
+            };
+            let color = tint.gamma_multiply(fade);
+            let radius = 10. + 18. * age;
+            p.circle_stroke(pos, radius, Stroke::new(2., color));
+            if !marker.respawn {
+                for dy in [-5., 5.] {
+                    let d = vec2(5., dy);
+                    p.line_segment([pos - d, pos + d], Stroke::new(2., color));
+                }
+            }
+            let galley = p.layout_no_wrap(text.into(), egui::FontId::proportional(10.), color);
+            let label = place_label(&mut labels, rect, pos, 17., galley.size() + vec2(10., 4.));
+            p.rect_filled(label, 4., Color::from_black_alpha(220).gamma_multiply(fade));
+            p.galley(label.min + vec2(5., 2.), galley, color);
         }
     }
     if matches!(controls.focus, Focus::Player(_)) && player.is_none() {
@@ -307,6 +368,7 @@ fn viewer_rotating_cars_stay_within_marker_bounds() {
                     serial: 1,
                     player: None,
                     ball: false,
+                    boost: None,
                     position: [0., 0., 30.],
                     forward: [c, s, 0.],
                     up: [-s * s, c * s, c],
@@ -317,6 +379,7 @@ fn viewer_rotating_cars_stay_within_marker_bounds() {
         })
         .collect();
     let clip = Clip {
+        markers: vec![],
         court: Court::Soccer,
         frames,
         goals: vec![],
