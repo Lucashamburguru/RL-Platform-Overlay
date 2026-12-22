@@ -6,6 +6,10 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+---
+
+## [0.1.69] - 2026-12-22
+
 ### Added
 
 - The lobby HUD and dashboard show rank divisions when the rank service supplies them. The compact HUD shows the division as a Roman numeral.
