@@ -155,7 +155,6 @@ pub(crate) fn render_overlay_settings_tab(
                     }
                 });
 
-                right.add_space(8.0);
                 setting_row(right, "Stats", |ui| {
                     if ui
                         .checkbox(&mut config_edit.show_stats, "Show Player Stats")
@@ -165,7 +164,6 @@ pub(crate) fn render_overlay_settings_tab(
                     }
                 });
 
-                right.add_space(8.0);
                 setting_row(right, "Matches", |ui| {
                     if ui
                         .checkbox(&mut config_edit.show_lobby_matches, "Show Match Counts")
@@ -175,12 +173,19 @@ pub(crate) fn render_overlay_settings_tab(
                     }
                 });
 
-                right.add_space(8.0);
                 setting_row(right, "Ranks", |ui| {
                     if ui
                         .checkbox(&mut config_edit.show_lobby_ranks, "Show Ranks & MMR")
                         .changed()
                     {
+                        *changed = true;
+                    }
+                });
+
+                setting_row(right, "Lobby leader", |ui| {
+                    if ui.checkbox(&mut config_edit.show_mmr_crown, "Show MMR Crown")
+                        .on_hover_text("Mark the highest known current MMR in this playlist on the lobby HUD and dashboard. Tied players share the crown.")
+                        .changed() {
                         *changed = true;
                     }
                 });

@@ -73,6 +73,7 @@ struct DashboardPlayerRow {
     boost_available: bool,
     rank_label: String,
     rank_lookup_failed: bool,
+    crowned: bool,
     mmr: Option<i32>,
     matches_played: Option<i32>,
     rank_note: Option<String>,
@@ -1853,6 +1854,9 @@ fn render_rank(ui: &mut egui::Ui, row: &DashboardPlayerRow) {
 
     let rating = rank_rating_label(&row.rank_label, row.mmr);
     ui.horizontal(|ui| {
+        if row.crowned {
+            super::lobby_overlay::render_crown(ui, 16.0);
+        }
         if let Some(icon) = super::lobby_overlay::rank_icon(&row.rank_label) {
             ui.add(
                 egui::Image::new(icon)
@@ -2447,6 +2451,7 @@ fn build_dashboard_rows(
                     && (context.is_replay || inferred_local_team == Some(player.team)),
                 rank_label,
                 rank_lookup_failed,
+                crowned: false,
                 mmr,
                 matches_played,
                 rank_note,
@@ -2455,6 +2460,15 @@ fn build_dashboard_rows(
         })
         .collect();
 
+    if let Some(leader) = super::lobby_overlay::mmr_leader(
+        context.config,
+        context.mode,
+        rows.iter().filter_map(|row| row.rank_snapshot.as_ref()),
+    ) {
+        for row in &mut rows {
+            row.crowned = leader.matches(row.rank_snapshot.as_ref(), context.config);
+        }
+    }
     rows.sort_by(|a, b| {
         team_sort_key(a.team)
             .cmp(&team_sort_key(b.team))
@@ -3081,6 +3095,48 @@ mod tests {
             assert_eq!(rows[0].damage, expected);
         }
     }
+    #[test]
+    fn crown_includes_local_ratings_shares_ties_and_skips_bots() {
+        let rating = |rating| TrackerSnapshot {
+            playlists: HashMap::from([(
+                11,
+                TrackerPlaylistSnapshot {
+                    name: "Doubles".into(),
+                    tier_name: "Diamond II".into(),
+                    rating,
+                    matches: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        let local = player("Local", 0, 0, true);
+        let mut tied = player("Tied", 1, 0, false);
+        tied.mmr = Some(rating(1020));
+        let mut lower = player("Lower", 0, 0, false);
+        lower.mmr = Some(rating(1010));
+        let mut bot = player("Bot", 1, 0, false);
+        bot.is_bot = true;
+        bot.mmr = Some(rating(2000));
+        let rows = build_dashboard_rows(
+            [local, tied, lower, bot],
+            rows_context(
+                &Config::default(),
+                SessionMode::Twos,
+                Some(0),
+                false,
+                Some(&rating(1020)),
+                &HashMap::new(),
+            ),
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.crowned)
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Local", "Tied"]
+        );
+    }
+
     #[test]
     fn dashboard_rows_sort_by_team_local_score_and_name() {
         let config = Config::default();

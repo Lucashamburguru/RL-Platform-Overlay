@@ -102,8 +102,12 @@ every five minutes while the tab is open or reminders are enabled. Use
 
 ### During a match
 
-- **Lobby overlay:** See player names, platforms, ranks, and MMR without a change
-  to the active window.
+- **Lobby overlay:** See player names, platforms, ranks, divisions and MMR without a change
+  to the active window. Compact mode shows the division as a Roman numeral next to the rank icon when available.
+  A gold crown marks the highest known current MMR in the active ranked playlist
+  on the HUD and dashboard. At least two human players must have comparable
+  ratings. Ties share the crown. Toggle **Show MMR Crown** in the lobby settings.
+  Peak ratings and ratings from other playlists do not count.
 - **Teammate boost HUD:** See teammate boost. You can change the display style,
   size, and position.
 - **Session** tracks completed live matches since app launch. Filter by mode,
@@ -117,6 +121,14 @@ every five minutes while the tab is open or reminders are enabled. Use
   automatic refresh after matches or use **Refresh MMR**. Ratings may lag
   behind results. Late baselines are labeled and reset on account or season
   changes. The HUD settings remain under **Overlay > Session**.
+- **Season rewards** in **Session** shows your earned tier and qualifying
+  wins toward the next tier. If the service omits the counters, it shows
+  **No season reward progress reported yet**. Try **Refresh MMR** after a ranked match.
+  The mode filter does not change account progress.
+- **How sticky is my MMR?** in **Session** compares Sigma across your ranked
+  playlists. Lower Sigma means less uncertainty and generally smaller rating
+  changes. The comparison uses your own playlists. It cannot predict the exact
+  change after a match. Use **Refresh MMR** to update both readings.
 - **Second-monitor dashboard:** Use a larger display of lobby and session data
   on another monitor.
 - **Panel positions:** Move the panels to the positions you want. During a

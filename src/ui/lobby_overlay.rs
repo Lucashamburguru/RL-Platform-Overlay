@@ -72,7 +72,7 @@ pub(super) fn preview_lobby_players(state: &Arc<AppState>) -> Vec<PlayerInfo> {
                 mmr: local_mmr
                     .current
                     .clone()
-                    .or_else(|| Some(preview_mmr(1150, "Champion I"))),
+                    .or_else(|| Some(preview_mmr(1150, "Champion I Div II"))),
             },
             PlayerInfo {
                 name: "OpponentOne".to_string(),
@@ -92,7 +92,7 @@ pub(super) fn preview_lobby_players(state: &Arc<AppState>) -> Vec<PlayerInfo> {
                 touches: 8,
                 car_touches: 1,
                 demos: 0,
-                mmr: Some(preview_mmr(1045, "Diamond II")),
+                mmr: Some(preview_mmr(1045, "Diamond II Div IV")),
             },
         ];
     }
@@ -168,7 +168,7 @@ fn preview_mmr(rating: i32, tier_name: &str) -> TrackerSnapshot {
         playlists,
         peak_rating: None,
         last_updated: None,
-        current_season: None,
+        ..Default::default()
     }
 }
 
@@ -352,6 +352,22 @@ pub(super) fn draw_lobby_panel(
                         .color(overlay_subtle_color()),
                 );
             } else {
+                let leader = mmr_leader(
+                    config,
+                    session_mode,
+                    sorted_players.iter().filter(|p| !p.is_bot).filter_map(|p| {
+                        p.mmr.as_ref().or_else(|| {
+                            is_local_lobby_player(
+                                p,
+                                local_identity,
+                                local_player_name,
+                                player_count,
+                            )
+                            .then_some(local_mmr.current.as_ref())
+                            .flatten()
+                        })
+                    }),
+                );
                 let mut previous_team = None;
                 for p in sorted_players {
                     if previous_team != Some(p.team) {
@@ -372,6 +388,7 @@ pub(super) fn draw_lobby_panel(
                         local_identity,
                         local_player_name,
                         &local_mmr,
+                        leader,
                         &failed_lookups,
                         player_count,
                         session_mode,
@@ -410,6 +427,7 @@ fn render_lobby_player_row(
     local_identity: Option<&LocalPlayerIdentity>,
     local_player_name: Option<&str>,
     local_mmr: &LocalMmrState,
+    leader: Option<MmrLeader>,
     failed_lookups: &HashMap<String, Instant>,
     player_count: usize,
     session_mode: SessionMode,
@@ -421,7 +439,10 @@ fn render_lobby_player_row(
         .mmr
         .as_ref()
         .or_else(|| is_local.then_some(local_mmr.current.as_ref()).flatten());
-    let rank = select_display_rank(mmr, session_mode, player_count, config.show_peak_rank);
+    let mut rank = select_display_rank(mmr, session_mode, player_count, config.show_peak_rank);
+    if let Some(rank) = &mut rank {
+        rank.crowned = !player.is_bot && leader.is_some_and(|top| top.matches(mmr, config));
+    }
     let rank_failed = rank.is_none()
         && if is_local {
             !local_mmr.error.is_empty()
@@ -815,6 +836,9 @@ fn render_mmr_badge(ui: &mut egui::Ui, rank: RankDisplay<'_>, show_rank_name: bo
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0 * scale;
+                if rank.crowned {
+                    render_crown(ui, 12.0 * scale);
+                }
                 if rank.is_peak {
                     ui.label(
                         egui::RichText::new("Peak")
@@ -825,9 +849,14 @@ fn render_mmr_badge(ui: &mut egui::Ui, rank: RankDisplay<'_>, show_rank_name: bo
                 if let Some(icon) = rank_icon(rank.tier_name) {
                     render_rank_icon(ui, icon, 12.0 * scale);
                 }
-                if show_rank_name {
+                let label = if show_rank_name {
+                    Some(rank.tier_name)
+                } else {
+                    rank.tier_name.split_once(" Div ").map(|(_, div)| div)
+                };
+                if let Some(label) = label {
                     ui.label(
-                        egui::RichText::new(rank.tier_name)
+                        egui::RichText::new(label)
                             .size(7.5 * scale)
                             .color(egui::Color32::from_rgb(180, 200, 255)),
                     );
@@ -872,6 +901,77 @@ fn compact_player_text(player: &PlayerInfo) -> String {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct MmrLeader {
+    playlist: i32,
+    rating: i32,
+}
+
+fn current_rating(
+    snapshot: &TrackerSnapshot,
+    playlist: i32,
+    config: &crate::state::Config,
+) -> Option<i32> {
+    if config.show_peak_rank && snapshot.peak_rating.is_some() {
+        return None;
+    }
+    // Display ranks may fall back to a different playlist. Never compare those.
+    snapshot
+        .playlists
+        .get(&playlist)
+        .filter(|p| !p.tier_name.is_empty())
+        .map(|p| p.rating)
+}
+
+impl MmrLeader {
+    pub(super) fn matches(
+        self,
+        snapshot: Option<&TrackerSnapshot>,
+        config: &crate::state::Config,
+    ) -> bool {
+        snapshot.and_then(|s| current_rating(s, self.playlist, config)) == Some(self.rating)
+    }
+}
+
+pub(super) fn mmr_leader<'a>(
+    config: &crate::state::Config,
+    mode: SessionMode,
+    snapshots: impl Iterator<Item = &'a TrackerSnapshot>,
+) -> Option<MmrLeader> {
+    if !config.show_mmr_crown {
+        return None;
+    }
+    let playlist = lobby_playlist_id(mode)?;
+    let mut ratings = snapshots.filter_map(|s| current_rating(s, playlist, config));
+    let first = ratings.next()?;
+    let rating = first.max(ratings.max()?);
+    Some(MmrLeader { playlist, rating })
+}
+
+pub(super) fn render_crown(ui: &mut egui::Ui, size: f32) {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    let point = |x, y| rect.min + egui::vec2(x, y) * size;
+    let gold = egui::Color32::from_rgb(255, 204, 68);
+    let painter = ui.painter();
+    for (left, tip, right) in [(0.14, 0.03, 0.57), (0.20, 0.50, 0.80), (0.43, 0.97, 0.86)] {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                point(left, 0.73),
+                point(tip, if tip == 0.5 { 0.06 } else { 0.25 }),
+                point(right, 0.73),
+            ],
+            gold,
+            egui::Stroke::NONE,
+        ));
+    }
+    painter.rect_filled(
+        egui::Rect::from_min_max(point(0.14, 0.8), point(0.86, 0.93)),
+        0.5,
+        gold,
+    );
+    response.on_hover_text("Highest known current MMR in this playlist");
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct RankDisplay<'a> {
     pub playlist_name: &'a str,
     pub tier_name: &'a str,
@@ -879,6 +979,7 @@ pub(super) struct RankDisplay<'a> {
     pub matches: Option<i32>,
     pub season: Option<&'a str>,
     pub is_peak: bool,
+    crowned: bool,
 }
 
 impl RankDisplay<'_> {
@@ -907,6 +1008,7 @@ pub(super) fn select_display_rank(
             matches: None,
             season: peak.season.as_deref(),
             is_peak: true,
+            crowned: false,
         });
     }
     let playlist = select_lobby_playlist(Some(snapshot), session_mode, player_count)?;
@@ -917,6 +1019,7 @@ pub(super) fn select_display_rank(
         matches: playlist.matches,
         season: None,
         is_peak: false,
+        crowned: false,
     })
 }
 
@@ -969,7 +1072,7 @@ fn best_rank(mmr: Option<&TrackerSnapshot>) -> Option<(String, i32)> {
 }
 
 pub(super) fn rank_icon(rank: &str) -> Option<egui::ImageSource<'static>> {
-    let rank = rank.trim();
+    let rank = rank.split(" Div ").next()?.trim();
     if rank.eq_ignore_ascii_case("bronze i") {
         Some(egui::include_image!("../../assets/ranks/bronze_1.png"))
     } else if rank.eq_ignore_ascii_case("bronze ii") {
@@ -1129,6 +1232,38 @@ mod tests {
     }
 
     #[test]
+    fn crown_only_compares_current_ratings_in_the_active_playlist() {
+        let mut config = crate::state::Config {
+            show_peak_rank: true,
+            ..Default::default()
+        };
+        let one = preview_mmr(1200, "Champion I");
+        let mut other = preview_mmr(1500, "Grand Champion I");
+        let mut fallback = preview_mmr(1800, "Grand Champion III");
+        fallback.playlists.remove(&11);
+        let top = mmr_leader(
+            &config,
+            SessionMode::Twos,
+            [&one, &other, &fallback].into_iter(),
+        )
+        .unwrap();
+        assert!(!top.matches(Some(&one), &config));
+        assert!(top.matches(Some(&other), &config));
+        assert!(!top.matches(Some(&fallback), &config));
+        assert!(mmr_leader(&config, SessionMode::Unknown, [&one, &other].into_iter()).is_none());
+        other.peak_rating = Some(crate::mmr::MmrPeakRating {
+            playlist_name: "Doubles".into(),
+            tier_name: "Grand Champion II".into(),
+            rating: 1600,
+            season: None,
+        });
+        assert!(mmr_leader(&config, SessionMode::Twos, [&one, &other].into_iter()).is_none());
+        config.show_peak_rank = false;
+        config.show_mmr_crown = false;
+        assert!(mmr_leader(&config, SessionMode::Twos, [&one, &other].into_iter()).is_none());
+    }
+
+    #[test]
     fn failed_rank_lookup_is_visible_in_both_lobby_layouts() {
         use crate::state::{Config, LobbyDisplayMode};
         use crate::ui::review_renderer::{ReviewRenderer, run_ui};
@@ -1150,7 +1285,11 @@ mod tests {
             team: 1,
             ..player("Opponent", "Epic|456|0", "Epic")
         };
-        let players = [local, opponent];
+        let teammate = PlayerInfo {
+            mmr: Some(preview_mmr(1480, "Grand Champion I Div IV")),
+            ..player("Teammate", "Epic|789|0", "Epic")
+        };
+        let players = [local, teammate, opponent];
         for (mode, filename) in [
             (LobbyDisplayMode::Compact, "rank-failure-compact.png"),
             (LobbyDisplayMode::Expanded, "rank-failure-expanded.png"),
@@ -1191,7 +1330,11 @@ mod tests {
             let path = std::env::var_os("RL_DASHBOARD_REVIEW_DIR")
                 .map(|dir| std::path::PathBuf::from(dir).join(filename));
             renderer.capture(&ctx, &output, size, path.as_deref());
-            for expected in [RANK_LOOKUP_FAILED, "MMR 944"] {
+            let division = match mode {
+                LobbyDisplayMode::Compact => "IV",
+                LobbyDisplayMode::Expanded => "Grand Champion I Div IV",
+            };
+            for expected in [RANK_LOOKUP_FAILED, "MMR 944", division] {
                 assert!(output.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == expected)
                 }), "missing lobby label in {filename}: {expected}");
@@ -1285,7 +1428,7 @@ mod tests {
             playlists,
             peak_rating: None,
             last_updated: None,
-            current_season: None,
+            ..Default::default()
         };
         let player = PlayerInfo {
             name: "CachedName".to_string(),
@@ -1322,7 +1465,7 @@ mod tests {
                     playlists,
                     peak_rating: None,
                     last_updated: None,
-                    current_season: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }));
@@ -1356,6 +1499,7 @@ mod tests {
 
     #[test]
     fn rank_icon_maps_current_rank_names() {
+        assert!(rank_icon("Champion III Div IV").is_some());
         assert!(rank_icon("Champion II").is_some());
         assert!(rank_icon("Grand Champion III").is_some());
         assert!(rank_icon("Supersonic Legend").is_some());
@@ -1426,7 +1570,7 @@ mod tests {
             playlists,
             peak_rating: None,
             last_updated: None,
-            current_season: None,
+            ..Default::default()
         };
 
         // 1. Should select 1v1 for 2 total players.

@@ -11,7 +11,7 @@ use tokio::time::sleep;
 
 const MMR_TRACKER_API_HOST: &str = "https://api.tracker.gg";
 const MMR_API_V2_HOST: &str = "https://mmr.kmdw.dev";
-const MMR_TRACKED_PLAYLIST_IDS: [i32; 11] = [0, 10, 11, 12, 13, 27, 28, 29, 30, 34, 63];
+const MMR_TRACKED_PLAYLIST_IDS: [i32; 12] = [0, 10, 11, 12, 13, 27, 28, 29, 30, 34, 61, 63];
 const MMR_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone)]
@@ -45,8 +45,18 @@ pub struct MmrPeakRating {
     pub season: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeasonRewards {
+    pub level: u8,
+    pub wins: u8,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MmrSnapshot {
+    #[serde(default)]
+    pub rewards: Option<SeasonRewards>,
+    #[serde(default)]
+    pub sigma_milli: HashMap<i32, u32>,
     pub playlists: HashMap<i32, MmrPlaylistSnapshot>,
     #[serde(default)]
     pub peak_rating: Option<MmrPeakRating>,
@@ -125,13 +135,17 @@ fn mmr_provider(id: MmrProviderId) -> &'static dyn MmrProvider {
 }
 
 fn default_mmr_provider() -> &'static dyn MmrProvider {
+    mmr_provider(selected_provider())
+}
+
+fn selected_provider() -> MmrProviderId {
     if self_hosted_mmr_api_host().is_some() {
-        return mmr_provider(MmrProviderId::MmrApiV2);
+        return MmrProviderId::MmrApiV2;
     }
     if std::env::var("RL_OVERLAY_MMR_PROVIDER").is_ok_and(|value| value == "tracker") {
-        return mmr_provider(MmrProviderId::Tracker);
+        return MmrProviderId::Tracker;
     }
-    mmr_provider(DEFAULT_MMR_PROVIDER)
+    DEFAULT_MMR_PROVIDER
 }
 
 fn self_hosted_mmr_api_host() -> Option<String> {
@@ -545,12 +559,13 @@ impl MmrProvider for HostedProvider {
         _xuid_cache: Option<&'a std::sync::Mutex<HashMap<String, String>>>,
         player: &'a TrackerPlayer,
     ) -> MmrProviderFuture<'a> {
-        Box::pin(async move {
-            let text = crate::mmr_service::fetch_skills(&rocket_league_player_id(player)).await?;
-            let response: MmrApiV2Response = serde_json::from_str(&text)?;
-            mmr_api_v2_snapshot(response)
-        })
+        Box::pin(fetch_hosted(player, false))
     }
+}
+
+async fn fetch_hosted(player: &TrackerPlayer, progress: bool) -> Result<MmrSnapshot, MmrError> {
+    let text = crate::mmr_service::fetch_skills(&rocket_league_player_id(player), progress).await?;
+    mmr_api_v2_snapshot(serde_json::from_str(&text)?)
 }
 
 pub async fn fetch_mmr_snapshot(
@@ -644,6 +659,12 @@ async fn fetch_with_fallback(
 
 #[derive(Deserialize)]
 struct MmrApiV2Response {
+    #[serde(default, rename = "rewardLevel")]
+    reward_level: Value,
+    #[serde(default, rename = "rewardWins")]
+    reward_wins: Value,
+    #[serde(default)]
+    sigma: Value,
     playlists: Option<Vec<MmrApiV2Playlist>>,
     #[serde(default)]
     error: Option<String>,
@@ -656,8 +677,7 @@ struct MmrApiV2Playlist {
     id: i32,
     mmr: i32,
     tier: i32,
-    #[allow(dead_code)]
-    division: i32,
+    division: Option<i32>,
 }
 
 async fn fetch_mmr_api_v2_snapshot(
@@ -704,10 +724,34 @@ fn mmr_api_v2_snapshot(response: MmrApiV2Response) -> Result<TrackerSnapshot, Mm
         )
     })?;
 
-    let mut snapshot = TrackerSnapshot::default();
+    // Optional progress fields must never invalidate an otherwise usable rank.
+    let rewards = match (
+        response.reward_level.as_u64(),
+        response.reward_wins.as_u64(),
+    ) {
+        (Some(level @ 0..=8), Some(wins @ 0..=10)) => Some(SeasonRewards {
+            level: level as u8,
+            wins: wins as u8,
+        }),
+        _ => None,
+    };
+    let mut snapshot = TrackerSnapshot {
+        rewards,
+        ..Default::default()
+    };
     for playlist in playlists {
         if !is_tracked_playlist(playlist.id) {
             continue;
+        }
+        if let Some(sigma) = response
+            .sigma
+            .get(playlist.id.to_string())
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.)
+        {
+            snapshot
+                .sigma_milli
+                .insert(playlist.id, (sigma * 1000.).round() as u32);
         }
         snapshot.playlists.insert(
             playlist.id,
@@ -715,7 +759,7 @@ fn mmr_api_v2_snapshot(response: MmrApiV2Response) -> Result<TrackerSnapshot, Mm
                 name: playlist_name(playlist.id).to_string(),
                 rating: playlist.mmr,
                 matches: None,
-                tier_name: tier_name(playlist.tier).to_string(),
+                tier_name: rank_label(playlist.tier, playlist.division),
             },
         );
     }
@@ -753,8 +797,17 @@ fn playlist_name(playlist_id: i32) -> &'static str {
         29 => "Ranked Dropshot",
         30 => "Ranked Snow Day",
         34 => "Tournament",
+        61 => "Ranked Quads 4v4",
         63 => "Playlist 63",
         _ => "Unknown Playlist",
+    }
+}
+
+fn rank_label(tier: i32, division: Option<i32>) -> String {
+    let name = tier_name(tier);
+    match (tier, division) {
+        (1..=21, Some(d @ 0..=3)) => format!("{name} Div {}", ["I", "II", "III", "IV"][d as usize]),
+        _ => name.to_owned(),
     }
 }
 
@@ -791,57 +844,57 @@ fn tier_name(tier: i32) -> &'static str {
         .unwrap_or("Unknown Rank")
 }
 
-type CachedTrackerPlayer = Option<(PlayerKey, TrackerSnapshot)>;
-type PendingTrackerPlayer = Option<(PlayerKey, String, TrackerPlayer)>;
+type LobbyTarget = (PlayerKey, String, TrackerPlayer);
 
-fn select_next_player(
+#[derive(Default)]
+struct LobbyLookups {
+    cached: Vec<(PlayerKey, TrackerSnapshot)>,
+    pending: Vec<LobbyTarget>,
+}
+
+fn lobby_lookups(
     players: &PlayerMap,
-    mmr_cache: &mut HashMap<String, MmrCacheEntry>,
-    fetching_players: &mut std::collections::HashSet<String>,
-    failed_fetches: &HashMap<String, Instant>,
-) -> (CachedTrackerPlayer, PendingTrackerPlayer) {
+    cache: &HashMap<String, MmrCacheEntry>,
+    failed: &HashMap<String, Instant>,
+) -> LobbyLookups {
+    let mut lookups = LobbyLookups::default();
     if players.len() <= 1 {
-        return (None, None);
+        return lookups;
     }
-    let mut target_player = None;
-    let mut cached_player = None;
-    for (player_key, info) in players.iter() {
-        // Only fetch for supported platforms and non-bots
-        if info.is_local || info.is_bot {
-            continue;
-        }
-
-        let Some((cache_key, tracker_player)) = tracker_player_from_info(info) else {
+    // The single worker expires cache and cooldown entries before selection.
+    for (key, info) in players.iter() {
+        let Some((id, player)) = tracker_player_from_info(info) else {
             continue;
         };
-
-        if let Some(cache_entry) = mmr_cache.get(&cache_key) {
-            if cache_entry.fetched_at.elapsed() < MMR_CACHE_TTL {
-                if info.mmr.is_none() {
-                    cached_player = Some((player_key.clone(), cache_entry.snapshot.clone()));
-                    break;
-                } else {
-                    continue;
-                }
+        if let Some(entry) = cache.get(&id) {
+            if info.mmr.is_none() {
+                lookups.cached.push((key.clone(), entry.snapshot.clone()));
             }
-            mmr_cache.remove(&cache_key);
-            fetching_players.remove(&cache_key);
+        } else if lookups.pending.len() < 8
+            && !failed.contains_key(&id)
+            && !lookups
+                .pending
+                .iter()
+                .any(|(_, existing, _)| existing == &id)
+        {
+            lookups.pending.push((key.clone(), id, player));
         }
-        // Published MMR can outlive an evicted cache entry. A displayed rating
-        // alone does not establish freshness; fetch it again when absent.
-
-        if fetching_players.contains(&cache_key) {
-            continue;
-        }
-
-        if failed_fetches.contains_key(&cache_key) {
-            continue;
-        }
-
-        target_player = Some((player_key.clone(), cache_key, tracker_player));
-        break;
     }
-    (cached_player, target_player)
+    lookups
+}
+
+fn parse_batch(body: &str, ids: &[String]) -> Result<HashMap<String, TrackerSnapshot>, MmrError> {
+    let payload: Value = serde_json::from_str(body)?;
+    let mut snapshots = HashMap::new();
+    for id in ids {
+        if let Some(row) = payload["players"].get(id)
+            && let Ok(response) = serde_json::from_value(row.clone())
+            && let Ok(snapshot) = mmr_api_v2_snapshot(response)
+        {
+            snapshots.insert(id.clone(), snapshot);
+        }
+    }
+    Ok(snapshots)
 }
 
 fn apply_player_mmr(
@@ -865,7 +918,7 @@ fn apply_player_mmr(
 
 pub fn start_mmr_fetch_task(state: Arc<AppState>) {
     tokio::spawn(async move {
-        let mut fetching_players = std::collections::HashSet::new();
+        let mut batch_retry_after: Option<Instant> = None;
         let mut mmr_cache: HashMap<String, MmrCacheEntry> = HashMap::new();
         let mut failed_fetches = Arc::new(HashMap::<String, Instant>::new());
         let mut cooldown_until = None;
@@ -894,7 +947,6 @@ pub fn start_mmr_fetch_task(state: Arc<AppState>) {
                 entries.sort_by_key(|e| e.1);
                 for (key, _) in entries.iter().take(500) {
                     mmr_cache.remove(key);
-                    fetching_players.remove(key);
                 }
             }
 
@@ -909,26 +961,70 @@ pub fn start_mmr_fetch_task(state: Arc<AppState>) {
                 continue;
             }
 
-            // Find a player that needs their MMR fetched
-            let (cached_player, target_player) = {
-                let players = state.game.players.load();
-                select_next_player(
-                    &players,
-                    &mut mmr_cache,
-                    &mut fetching_players,
-                    &failed_fetches,
-                )
-            };
-
-            if let Some((player_key, snapshot)) = cached_player {
-                apply_player_mmr(&state, &player_key, snapshot, true);
-                continue;
+            let LobbyLookups {
+                cached,
+                mut pending,
+            } = lobby_lookups(&state.game.players.load(), &mmr_cache, &failed_fetches);
+            for (key, snapshot) in cached {
+                apply_player_mmr(&state, &key, snapshot, true);
             }
 
-            if let Some((player_key, cache_key, tracker_player)) = target_player {
+            if pending.len() > 1
+                && selected_provider() == MmrProviderId::Hosted
+                && batch_retry_after.is_none_or(|until| Instant::now() >= until)
+            {
+                let ids: Vec<_> = pending
+                    .iter()
+                    .map(|(_, _, player)| rocket_league_player_id(player))
+                    .collect();
+                let result = crate::mmr_service::fetch_batch(&ids)
+                    .await
+                    .and_then(|body| parse_batch(&body, &ids));
+                match result {
+                    Ok(mut snapshots) => {
+                        append_tracker_log(
+                            &state,
+                            format!(
+                                "Lobby batch returned {} of {} ranks",
+                                snapshots.len(),
+                                ids.len()
+                            ),
+                        );
+                        pending.retain(|(key, cache_key, player)| {
+                            let Some(snapshot) = snapshots.remove(&rocket_league_player_id(player))
+                            else {
+                                return true;
+                            };
+                            apply_player_mmr(&state, key, snapshot.clone(), false);
+                            mmr_cache.insert(
+                                cache_key.clone(),
+                                MmrCacheEntry {
+                                    snapshot,
+                                    fetched_at: Instant::now(),
+                                },
+                            );
+                            false
+                        });
+                        if pending.is_empty() {
+                            continue;
+                        }
+                    }
+                    Err(MmrError::HttpStatus(401 | 403 | 429)) => {
+                        cooldown_until = Some(Instant::now() + Duration::from_secs(60));
+                        continue;
+                    }
+                    Err(_) => append_tracker_log(
+                        &state,
+                        "Batch unavailable, using individual lookups".into(),
+                    ),
+                }
+                // Avoid repeating a partial batch or hammering an older gateway.
+                batch_retry_after = Some(Instant::now() + Duration::from_secs(30));
+            }
+            if let Some((player_key, cache_key, tracker_player)) = pending.into_iter().next() {
                 let name = tracker_player.player_name.clone();
                 let provider = default_mmr_provider();
-                fetching_players.insert(cache_key.clone());
+
                 append_tracker_log(
                     &state,
                     format!(
@@ -1050,7 +1146,6 @@ pub fn start_mmr_fetch_task(state: Arc<AppState>) {
                         }
                     }
                 }
-                fetching_players.remove(&cache_key);
             }
         }
     });
@@ -1262,12 +1357,16 @@ pub fn start_local_mmr_refresh(state: Arc<AppState>) {
                 provider.name()
             ),
         );
-        let result = fetch_mmr_snapshot(
-            &state.system.http_client,
-            Some(&state.mmr.xuid_gamertag_cache),
-            &tracker_player,
-        )
-        .await
+        let result = if selected_provider() == MmrProviderId::Hosted {
+            fetch_hosted(&tracker_player, true).await
+        } else {
+            fetch_mmr_snapshot(
+                &state.system.http_client,
+                Some(&state.mmr.xuid_gamertag_cache),
+                &tracker_player,
+            )
+            .await
+        }
         .map_err(|error| error.to_string());
 
         let completion_log = match &result {
@@ -1567,9 +1666,26 @@ mod tests {
         assert_eq!(snapshot.playlists[&11].rating, 1234);
         assert_eq!(snapshot.playlists[&11].matches, None);
         assert_eq!(snapshot.playlists[&11].name, "Ranked Doubles 2v2");
-        assert_eq!(snapshot.playlists[&11].tier_name, "Champion I");
-        assert_eq!(snapshot.playlists[&27].tier_name, "Diamond II");
+        assert_eq!(snapshot.playlists[&11].tier_name, "Champion I Div III");
+        assert_eq!(snapshot.playlists[&27].tier_name, "Diamond II Div I");
         assert!(snapshot.peak_rating.is_none());
+    }
+
+    #[test]
+    fn optional_progress_does_not_break_rank_lookups() {
+        let parse = |level: Value, wins: Value| {
+            let response = serde_json::json!({
+                "playlists":[{"id":11,"mmr":1000,"tier":14},{"id":13,"mmr":1050,"tier":15}],
+                "rewardLevel":level,"rewardWins":wins,"sigma":{"11":2.51,"13":-1,"99":4}
+            });
+            mmr_api_v2_snapshot(serde_json::from_value(response).unwrap()).unwrap()
+        };
+        let snapshot = parse(0.into(), 0.into());
+        assert_eq!(snapshot.rewards, Some(SeasonRewards { level: 0, wins: 0 }));
+        assert_eq!(snapshot.sigma_milli, HashMap::from([(11, 2510)]));
+        assert_eq!(parse(4.into(), 11.into()).rewards, None);
+        assert_eq!(parse(9.into(), 1.into()).rewards, None);
+        assert_eq!(parse(3.into(), Value::Null).rewards, None);
     }
 
     #[test]
@@ -2180,9 +2296,9 @@ mod tests {
         // Match the worker's eviction before selection, with a published snapshot
         // still present (including the empty snapshot used for a cached 404).
         cache.retain(|_, entry| entry.fetched_at.elapsed() < MMR_CACHE_TTL);
-        let mut fetching = std::collections::HashSet::new();
+
         let failures = HashMap::new();
-        let (_, next) = select_next_player(&players, &mut cache, &mut fetching, &failures);
+        let next = lobby_lookups(&players, &cache, &failures).pending.pop();
         assert_eq!(next.unwrap().1, cache_key);
         cache.insert(
             cache_key,
@@ -2191,8 +2307,25 @@ mod tests {
                 fetched_at: Instant::now(),
             },
         );
-        let (_, next) = select_next_player(&players, &mut cache, &mut fetching, &failures);
+        let next = lobby_lookups(&players, &cache, &failures).pending.pop();
         assert!(next.is_none());
+    }
+
+    #[test]
+    fn batch_keeps_only_valid_requested_rows() {
+        let row = serde_json::json!({"playlists":[{"id":11,"mmr":1200,"tier":16,"division":3}]});
+        let data = serde_json::json!({"players":{"extra":row,"bad":{},"good":row}});
+        let rows = parse_batch(
+            &data.to_string(),
+            &["bad".into(), "good".into(), "absent".into()],
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows["good"].playlists[&11].tier_name, "Champion I Div IV");
+        assert_eq!(rank_label(22, Some(0)), "Supersonic Legend");
+        assert_eq!(rank_label(0, Some(2)), "Unranked");
+        assert_eq!(rank_label(16, Some(4)), "Champion I");
+        assert_eq!(rank_label(16, None), "Champion I");
     }
 
     #[test]
@@ -2217,33 +2350,15 @@ mod tests {
             },
         );
 
-        let mut mmr_cache = HashMap::new();
-        let mut fetching_players = std::collections::HashSet::new();
+        let mmr_cache = HashMap::new();
         let mut failed_fetches = HashMap::new();
-
-        // 1. Select when no cooldowns are active.
-        let (_, target) = select_next_player(
-            &players,
-            &mut mmr_cache,
-            &mut fetching_players,
-            &failed_fetches,
-        );
-        let (selected_key, selected_cache_key, selected_player) = target.unwrap();
-        assert!(
-            selected_player.player_name == "Player1" || selected_player.player_name == "Player2"
-        );
-
-        // 2. Put the selected player on cooldown in failed_fetches.
+        let mut targets = lobby_lookups(&players, &mmr_cache, &failed_fetches).pending;
+        assert_eq!(targets.len(), 2);
+        let (selected_key, selected_cache_key, _) = targets.pop().unwrap();
         failed_fetches.insert(selected_cache_key, Instant::now() + Duration::from_secs(60));
-
-        // 3. Select again, the other player must be chosen because the first one is on cooldown.
-        let (_, target2) = select_next_player(
-            &players,
-            &mut mmr_cache,
-            &mut fetching_players,
-            &failed_fetches,
-        );
-        let (second_key, _, second_player) = target2.unwrap();
+        let mut targets = lobby_lookups(&players, &mmr_cache, &failed_fetches).pending;
+        assert_eq!(targets.len(), 1);
+        let (second_key, _, second_player) = targets.pop().unwrap();
         assert_ne!(selected_key, second_key);
         assert!(second_player.player_name == "Player1" || second_player.player_name == "Player2");
     }

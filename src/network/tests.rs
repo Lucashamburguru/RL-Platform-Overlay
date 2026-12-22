@@ -378,6 +378,7 @@ fn store_players_preserves_existing_mmr_when_update_omits_it() {
         peak_rating: None,
         last_updated: Some("now".to_string()),
         current_season: Some(20),
+        ..Default::default()
     };
 
     let mut initial = std::collections::HashMap::new();

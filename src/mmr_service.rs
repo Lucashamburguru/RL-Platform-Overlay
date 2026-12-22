@@ -89,6 +89,7 @@ async fn fetch_from(
     host: &str,
     credential_path: &Path,
     route: &str,
+    body: Option<&str>,
 ) -> Result<String, MmrError> {
     let path = credential_path.to_owned();
     let key = tokio::task::spawn_blocking(move || installation_key(&path))
@@ -97,7 +98,18 @@ async fn fetch_from(
             MmrError::ProviderResponse("Could not load the rank service credential.".into())
         })??;
     let url = format!("{host}/{route}");
-    let mut response = client.get(&url).bearer_auth(&key).send().await?;
+    let request = || {
+        match body {
+            Some(json) => client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .body(json.to_owned()),
+            None => client.get(&url),
+        }
+        .bearer_auth(&key)
+        .send()
+    };
+    let mut response = request().await?;
     if response.status().as_u16() == 401 {
         let registration = client
             .post(format!("{host}/installations"))
@@ -108,7 +120,7 @@ async fn fetch_from(
         if !registration.status().is_success() {
             return Err(MmrError::HttpStatus(registration.status().as_u16()));
         }
-        response = client.get(&url).bearer_auth(&key).send().await?;
+        response = request().await?;
     }
     if !response.status().is_success() {
         return Err(MmrError::HttpStatus(response.status().as_u16()));
@@ -126,11 +138,15 @@ async fn fetch_from(
     String::from_utf8(body).map_err(|_| MmrError::Decode("Invalid rank service response.".into()))
 }
 
-pub(crate) async fn fetch_skills(player_id: &str) -> Result<String, MmrError> {
-    fetch(&format!(
-        "get-skills?playerId={}",
-        urlencoding::encode(player_id)
-    ))
+pub(crate) async fn fetch_skills(player_id: &str, progress: bool) -> Result<String, MmrError> {
+    fetch(
+        &format!(
+            "get-skills?playerId={}{}",
+            urlencoding::encode(player_id),
+            if progress { "&progress=1" } else { "" }
+        ),
+        None,
+    )
     .await
 }
 
@@ -143,10 +159,15 @@ fn schedule_route(region: &str) -> String {
 }
 
 pub(crate) async fn fetch_schedule(region: &str) -> Result<String, MmrError> {
-    fetch(&schedule_route(region)).await
+    fetch(&schedule_route(region), None).await
 }
 
-async fn fetch(route: &str) -> Result<String, MmrError> {
+pub(crate) async fn fetch_batch(ids: &[String]) -> Result<String, MmrError> {
+    let body = serde_json::json!({"playerIds": ids}).to_string();
+    fetch("get-skills-batch", Some(&body)).await
+}
+
+async fn fetch(route: &str, body: Option<&str>) -> Result<String, MmrError> {
     let client = CLIENT.as_ref().map_err(|_| {
         MmrError::ProviderResponse("Could not initialize the rank service connection.".into())
     })?;
@@ -157,7 +178,7 @@ async fn fetch(route: &str) -> Result<String, MmrError> {
             )
         })?
         .join("rank-service.json");
-    fetch_from(client, SERVICE_URL, &path, route).await
+    fetch_from(client, SERVICE_URL, &path, route, body).await
 }
 
 #[cfg(test)]
@@ -205,6 +226,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_retries_with_the_original_post_body_after_registration() {
+        let (host, server) = fixture(&[401, 201, 200]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = wreq::Client::builder().no_proxy().build().unwrap();
+        let body = r#"{"playerIds":["Steam|1|0","Epic|2|0"]}"#;
+        fetch_from(
+            &client,
+            &host,
+            &dir.path().join("key"),
+            "get-skills-batch",
+            Some(body),
+        )
+        .await
+        .unwrap();
+        let requests = server.await.unwrap();
+        for i in [0, 2] {
+            assert!(requests[i].starts_with("POST /get-skills-batch "));
+            assert!(requests[i].ends_with(body));
+            assert!(
+                requests[i]
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer rlpo_")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn schedules_use_the_same_private_service_auth_without_player_id() {
         assert_eq!(schedule_route(""), "get-tournaments");
         let (host, server) = fixture(&[401, 201, 200]).await;
@@ -215,6 +263,7 @@ mod tests {
             &host,
             &dir.path().join("key"),
             &schedule_route("USE"),
+            None,
         )
         .await
         .unwrap();
@@ -235,12 +284,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rank-service.json");
         let client = wreq::Client::builder().no_proxy().build().unwrap();
-        fetch_from(&client, &host, &path, "get-skills?playerId=Steam%7C123%7C0")
-            .await
-            .unwrap();
-        fetch_from(&client, &host, &path, "get-skills?playerId=Steam%7C123%7C0")
-            .await
-            .unwrap();
+        fetch_from(
+            &client,
+            &host,
+            &path,
+            "get-skills?playerId=Steam%7C123%7C0",
+            None,
+        )
+        .await
+        .unwrap();
+        fetch_from(
+            &client,
+            &host,
+            &path,
+            "get-skills?playerId=Steam%7C123%7C0",
+            None,
+        )
+        .await
+        .unwrap();
         let requests = server.await.unwrap();
         let key = installation_key(&path).unwrap();
         assert!(requests[1].starts_with("POST /installations "));
@@ -274,7 +335,14 @@ mod tests {
         let key = installation_key(&path).unwrap();
         let client = wreq::Client::builder().no_proxy().build().unwrap();
         assert!(matches!(
-            fetch_from(&client, &host, &path, "get-skills?playerId=Steam%7C123%7C0").await,
+            fetch_from(
+                &client,
+                &host,
+                &path,
+                "get-skills?playerId=Steam%7C123%7C0",
+                None
+            )
+            .await,
             Err(MmrError::HttpStatus(403))
         ));
         assert_eq!(installation_key(&path).unwrap(), key);

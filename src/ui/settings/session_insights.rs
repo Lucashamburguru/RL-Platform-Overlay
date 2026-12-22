@@ -326,6 +326,89 @@ pub(crate) fn render(ui: &mut Ui, state: &Arc<AppState>) {
     ui.data_mut(|d| d.insert_temp(id, options));
 }
 
+const REWARD_TIERS: [&str; 9] = [
+    "Unranked",
+    "Bronze",
+    "Silver",
+    "Gold",
+    "Platinum",
+    "Diamond",
+    "Champion",
+    "Grand Champion",
+    "Supersonic Legend",
+];
+
+fn season_rewards(ui: &mut Ui, rewards: Option<crate::mmr::SeasonRewards>) {
+    let Some(reward) = rewards else {
+        ui.weak("No season reward progress reported yet")
+            .on_hover_text(
+                "Try Refresh MMR after a ranked match. Some providers omit season rewards.",
+            );
+        return;
+    };
+    let level = usize::from(reward.level);
+    let Some(earned) = REWARD_TIERS.get(level) else {
+        return;
+    };
+    egui::Frame::new().fill(PANEL).corner_radius(7.).inner_margin(10.).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Season rewards");
+            ui.colored_label(WIN, *earned);
+            if let Some(next) = REWARD_TIERS.get(level + 1) {
+                ui.colored_label(MUTED, format!("{} / 10 wins toward {next}", reward.wins));
+            } else {
+                ui.colored_label(WIN, "All tiers earned");
+            }
+        });
+        if let Some(next) = REWARD_TIERS.get(level + 1) {
+            ui.add(egui::ProgressBar::new(f32::from(reward.wins) / 10.).desired_height(6.).fill(BLUE))
+                .on_hover_text(format!("Win competitive matches at {next} or higher. Progress is shared across playlists."));
+        }
+    });
+    ui.add_space(4.);
+}
+
+fn stickiness(ui: &mut Ui, snapshot: &crate::mmr::MmrSnapshot) {
+    let mut rows = [
+        SessionMode::Ones,
+        SessionMode::Twos,
+        SessionMode::Threes,
+        SessionMode::Quads,
+        SessionMode::Hoops,
+        SessionMode::Rumble,
+        SessionMode::Dropshot,
+        SessionMode::Snowday,
+    ]
+    .into_iter()
+    .filter_map(|mode| {
+        let sigma = *snapshot.sigma_milli.get(&mode.ranked_playlist_id()?)?;
+        Some((sigma, mode))
+    })
+    .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return;
+    }
+    rows.sort_unstable();
+    let min = rows[0].0;
+    let max = rows[rows.len() - 1].0;
+    ui.collapsing("How sticky is my MMR?", |ui| {
+        ui.label("Lower Sigma means a stickier rating. Higher Sigma means more uncertainty and potentially larger gains or losses. The matchup also matters.");
+        egui::Grid::new("session_sigma").spacing([16.,4.]).show(ui, |ui| {
+            for (value,mode) in rows {
+                ui.strong(mode.label());
+                ui.monospace(format!("Sigma {:.3}", f64::from(value)/1000.));
+                if min != max && value == min {
+                    ui.colored_label(WIN, "Stickiest");
+                } else if min != max && value == max {
+                    ui.colored_label(BLUE, "Least sticky");
+                }
+                ui.end_row();
+            }
+        });
+    });
+}
+
 fn mmr(
     ui: &mut Ui,
     ratings: &LocalMmrState,
@@ -344,6 +427,9 @@ fn mmr(
                 .truncate(),
         )
         .on_hover_text(&ratings.error);
+    }
+    if let Some(snapshot) = &ratings.current {
+        season_rewards(ui, snapshot.rewards);
     }
     let mut shown = false;
     for &m in modes {
@@ -376,6 +462,10 @@ fn mmr(
                     egui::RichText::new(signed(delta)).strong(),
                 );
             }
+            if let Some(value) = ratings.current.as_ref().and_then(|s| s.sigma_milli.get(&id)) {
+                ui.colored_label(BLUE, format!("Sigma {:.3}", f64::from(*value)/1000.))
+                    .on_hover_text("Lower Sigma means stickier MMR. Expand the comparison below to see all ranked playlists.");
+            }
             if games
                 .iter()
                 .take(r.first_after as usize)
@@ -392,6 +482,9 @@ fn mmr(
             }
         });
         response.response.on_hover_text("First to latest rating for this playlist and account. Provider updates may lag behind results.");
+    }
+    if let Some(snapshot) = &ratings.current {
+        stickiness(ui, snapshot);
     }
     if !shown {
         ui.weak(if games.is_empty() {
@@ -633,6 +726,8 @@ mod tests {
     fn snapshot(rating: i32) -> TrackerSnapshot {
         let mut s = TrackerSnapshot {
             current_season: Some(3),
+            rewards: Some(crate::mmr::SeasonRewards { level: 5, wins: 7 }),
+            sigma_milli: std::collections::HashMap::from([(11, 3500), (27, 4123)]),
             ..Default::default()
         };
         for (id, value) in [(11, rating), (27, 2100 - rating)] {
@@ -680,6 +775,28 @@ mod tests {
         assert_eq!(r.session_ratings[&11].start, 900);
     }
 
+    #[test]
+    fn reward_status_handles_unavailable_and_top_tier() {
+        for (rewards, expected) in [
+            (None, "No season reward progress reported yet"),
+            (
+                Some(crate::mmr::SeasonRewards { level: 0, wins: 0 }),
+                "0 / 10 wins toward Bronze",
+            ),
+            (
+                Some(crate::mmr::SeasonRewards { level: 8, wins: 0 }),
+                "All tiers earned",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let output =
+                crate::ui::review_renderer::run_ui(&ctx, egui::RawInput::default(), |root| {
+                    egui::CentralPanel::default().show(root, |ui| season_rewards(ui, rewards));
+                });
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == expected)), "missing {expected}");
+        }
+    }
+
     #[tokio::test]
     async fn session_insights_layout() {
         let state = AppState::new();
@@ -690,6 +807,7 @@ mod tests {
         let mut ratings = LocalMmrState::default();
         ratings.observe_ratings(&snapshot(1100), 0);
         ratings.observe_ratings(&snapshot(1128), 12);
+        ratings.current = Some(snapshot(1128));
         state.mmr.local_mmr.store(Arc::new(ratings));
         for (w, h) in [(640., 600.), (760., 820.), (1100., 820.)] {
             let ctx = egui::Context::default();
@@ -713,6 +831,16 @@ mod tests {
                         });
                     },
                 );
+                if i == 2 {
+                    for expected in [
+                        "7 / 10 wins toward Champion",
+                        "Sigma 3.500",
+                        "Sigma 4.123",
+                        "How sticky is my MMR?",
+                    ] {
+                        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == expected)), "missing {expected}");
+                    }
+                }
                 let path = std::env::var_os("RL_VIEWER_PREVIEW")
                     .filter(|_| i == 2)
                     .map(|dir| std::path::Path::new(&dir).join(format!("session-{w}.png")));

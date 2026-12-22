@@ -144,6 +144,12 @@ does not read SQLite or change history preferences. Local rank refreshes retain
 the first and latest ratings per playlist and season. After a result in a mode
 with a ranked playlist, the network handler schedules a refresh after 20 seconds
 through the existing account, rank setting, cooldown and single-flight checks.
+Hosted local refreshes request `progress=1` on the single-player route. The gateway
+caches these results separately for 15 seconds because batch snapshots omit
+season rewards. The Session tab reads the latest account snapshot for reward
+level, qualifying wins and per-playlist Sigma (stored in thousandths). Absent
+counters mean unavailable, even if the player has a current competitive rank.
+No match results are used to infer missing progress.
 
 
 Completed matches can update SQLite history, trigger post-match automation, and schedule replay upload
@@ -290,6 +296,17 @@ On non-Windows systems, the launched primary viewport uses the platform's fullsc
 - Diagnostic logs or support exports are created only by the relevant enabled or explicit user action; recent raw Stats API events are otherwise memory-only.
 
 The application data directory is `%APPDATA%/RL-Platform-Overlay` on Windows and `$XDG_CONFIG_HOME/rl-platform-overlay` or `~/.config/rl-platform-overlay` on other supported systems.
+
+### Lobby ranks
+
+The hosted provider sends up to eight distinct uncached remote player IDs to
+`POST /get-skills-batch`. The gateway shares its per-player cache with
+`GET /get-skills` and sends new misses in one PsyNet request. The overlay
+matches results by ID. Missing or malformed rows fall back to paced individual
+lookups. Authorization and rate-limit errors trigger a cooldown. Local refreshes,
+single misses and provider overrides continue to use individual lookups.
+Ranked tiers Bronze I through Grand Champion III display API divisions 0–3
+as I–IV. Missing divisions are omitted.
 
 ### Tournament schedule
 

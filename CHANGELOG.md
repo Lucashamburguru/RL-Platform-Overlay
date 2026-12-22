@@ -6,6 +6,24 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+### Added
+
+- The lobby HUD and dashboard show rank divisions when the rank service supplies them. The compact HUD shows the division as a Roman numeral.
+- A gold crown shows who has the highest known MMR in the current playlist. Players with the same highest MMR share the crown. Clear **Show MMR Crown** to hide it.
+- The app now shows ranked 4v4 ratings.
+- **Session** shows your season reward level and the number of wins toward the next level. If the rank service sends no progress data, the app tells you.
+- Open **How sticky is my MMR?** in **Session** to compare your ranked playlists. A lower Sigma means less uncertainty about your rating. Your MMR usually changes less after each match.
+- The replay viewer can show boost meters above cars. It can also show where a car was demolished and where the player returned. Use **View options** to control these displays separately.
+
+### Changed
+
+- The app can get ranks for up to eight lobby players in one request. It uses saved results when possible. If a result is missing, the app can try again for that player.
+- The app uses updated libraries to display local times, check fonts and load images.
+
+### Fixed
+
+- The replay camera can follow the same player after the player returns in a new car. The player list now uses numbers to distinguish players with the same name.
+
 ---
 
 ## [0.1.68] - 2026-12-15

@@ -25,6 +25,8 @@ pub struct HudLayout {
     pub show_lobby_matches: bool,
     pub show_lobby_ranks: bool,
     pub show_peak_rank: bool,
+    #[serde(default = "default_crown")]
+    pub show_mmr_crown: bool,
     pub show_bots: bool,
     pub show_teammate_boost: bool,
     pub teammate_hud_scale: f32,
@@ -41,6 +43,10 @@ pub struct HudLayout {
     pub session_manual_position: Option<[f32; 2]>,
 }
 
+fn default_crown() -> bool {
+    true
+}
+
 impl HudProfile {
     pub fn capture(name: &str, config: &Config) -> Result<Self, String> {
         let profile = Self {
@@ -55,6 +61,7 @@ impl HudProfile {
                 show_lobby_matches: config.show_lobby_matches,
                 show_lobby_ranks: config.show_lobby_ranks,
                 show_peak_rank: config.show_peak_rank,
+                show_mmr_crown: config.show_mmr_crown,
                 show_bots: config.show_bots,
                 show_teammate_boost: config.show_teammate_boost,
                 teammate_hud_scale: config.teammate_hud_scale,
@@ -137,6 +144,7 @@ impl HudProfile {
         config.show_lobby_matches = self.layout.show_lobby_matches;
         config.show_lobby_ranks = self.layout.show_lobby_ranks;
         config.show_peak_rank = self.layout.show_peak_rank;
+        config.show_mmr_crown = self.layout.show_mmr_crown;
         config.show_bots = self.layout.show_bots;
         config.show_teammate_boost = self.layout.show_teammate_boost;
         config.teammate_hud_scale = self.layout.teammate_hud_scale;
@@ -181,6 +189,7 @@ mod tests {
             ballchasing_api_key: "private-token".into(),
             rocket_league_path: "/private/install".into(),
             ui_scale: 1.3,
+            show_mmr_crown: false,
             lobby_manual_position: Some([10.0, 20.0]),
             ..Default::default()
         };
@@ -199,6 +208,18 @@ mod tests {
         };
         profile.apply(&mut target).unwrap();
         assert_eq!(target.ui_scale, 1.3);
+        assert!(!target.show_mmr_crown);
+        let mut legacy = serde_json::to_value(&profile).unwrap();
+        legacy["layout"]
+            .as_object_mut()
+            .unwrap()
+            .remove("show_mmr_crown");
+        assert!(
+            HudProfile::import(&legacy.to_string())
+                .unwrap()
+                .layout
+                .show_mmr_crown
+        );
         assert_eq!(target.lobby_manual_position, Some([10.0, 20.0]));
         assert_eq!(target.ballchasing_api_key, "my-token");
         assert!(target.auto_gg);
