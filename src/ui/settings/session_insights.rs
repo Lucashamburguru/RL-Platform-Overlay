@@ -369,7 +369,17 @@ fn season_rewards(ui: &mut Ui, rewards: Option<crate::mmr::SeasonRewards>) {
     ui.add_space(4.);
 }
 
-fn stickiness(ui: &mut Ui, snapshot: &crate::mmr::MmrSnapshot) {
+// Display bands centered on the sample median of 3.500 Sigma.
+// Use fixed cutoffs so adding a playlist cannot change another playlist's label.
+fn stickiness_level(sigma_milli: u32) -> (&'static str, Color) {
+    match sigma_milli {
+        ..=3000 => ("High", WIN),
+        3001..=4000 => ("Medium", INK),
+        _ => ("Low", BLUE),
+    }
+}
+
+fn stickiness_rows(snapshot: &crate::mmr::MmrSnapshot) -> Vec<(u32, SessionMode)> {
     let mut rows = [
         SessionMode::Ones,
         SessionMode::Twos,
@@ -386,27 +396,34 @@ fn stickiness(ui: &mut Ui, snapshot: &crate::mmr::MmrSnapshot) {
         Some((sigma, mode))
     })
     .collect::<Vec<_>>();
-    if rows.is_empty() {
-        return;
-    }
     rows.sort_unstable();
-    let min = rows[0].0;
-    let max = rows[rows.len() - 1].0;
-    ui.collapsing("How sticky is my MMR?", |ui| {
-        ui.label("Lower Sigma means a stickier rating. Higher Sigma means more uncertainty and potentially larger gains or losses. The matchup also matters.");
-        egui::Grid::new("session_sigma").spacing([16.,4.]).show(ui, |ui| {
-            for (value,mode) in rows {
+    rows
+}
+
+fn stickiness(ui: &mut Ui, snapshot: &crate::mmr::MmrSnapshot) {
+    let rows = stickiness_rows(snapshot);
+    if !rows.is_empty() {
+        ui.collapsing("How sticky is my MMR?", |ui| stickiness_table(ui, rows));
+    }
+}
+
+fn stickiness_table(ui: &mut Ui, rows: Vec<(u32, SessionMode)>) {
+    ui.colored_label(MUTED, "Lower Sigma means higher stickiness. Your MMR usually changes less, depending on the matchup.");
+    egui::Grid::new("session_sigma").spacing([16., 4.]).show(ui, |ui| {
+            ui.colored_label(MUTED, "Playlist");
+            ui.colored_label(MUTED, "Stickiness");
+            ui.colored_label(MUTED, "Sigma");
+            ui.end_row();
+            for (value, mode) in rows {
+                let (label, color) = stickiness_level(value);
                 ui.strong(mode.label());
-                ui.monospace(format!("Sigma {:.3}", f64::from(value)/1000.));
-                if min != max && value == min {
-                    ui.colored_label(WIN, "Stickiest");
-                } else if min != max && value == max {
-                    ui.colored_label(BLUE, "Least sticky");
-                }
+                ui.colored_label(color, label).on_hover_text(
+                    "Estimated stickiness by Sigma\nHigh  ≤ 3.000\nMedium  3.001–4.000\nLow  > 4.000",
+                );
+                ui.monospace(format!("{:.3}", f64::from(value) / 1000.));
                 ui.end_row();
             }
         });
-    });
 }
 
 fn mmr(
@@ -463,8 +480,9 @@ fn mmr(
                 );
             }
             if let Some(value) = ratings.current.as_ref().and_then(|s| s.sigma_milli.get(&id)) {
-                ui.colored_label(BLUE, format!("Sigma {:.3}", f64::from(*value)/1000.))
-                    .on_hover_text("Lower Sigma means stickier MMR. Expand the comparison below to see all ranked playlists.");
+                let (level, color) = stickiness_level(*value);
+                ui.colored_label(color, format!("Sigma {:.3}", f64::from(*value) / 1000.))
+                    .on_hover_text(format!("{level} stickiness. Lower Sigma means stickier MMR. Expand the comparison below to see all ranked playlists."));
             }
             if games
                 .iter()
@@ -684,7 +702,7 @@ fn compare(ui: &mut Ui, games: &Games<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mmr::{TrackerPlaylistSnapshot, TrackerSnapshot};
+    use crate::mmr::{MmrPlaylistSnapshot, MmrSnapshot};
     use crate::session::PersonalStats;
     fn sample() -> Vec<SessionGame> {
         [
@@ -723,8 +741,8 @@ mod tests {
         })
         .collect()
     }
-    fn snapshot(rating: i32) -> TrackerSnapshot {
-        let mut s = TrackerSnapshot {
+    fn snapshot(rating: i32) -> MmrSnapshot {
+        let mut s = MmrSnapshot {
             current_season: Some(3),
             rewards: Some(crate::mmr::SeasonRewards { level: 5, wins: 7 }),
             sigma_milli: std::collections::HashMap::from([(11, 3500), (27, 4123)]),
@@ -733,7 +751,7 @@ mod tests {
         for (id, value) in [(11, rating), (27, 2100 - rating)] {
             s.playlists.insert(
                 id,
-                TrackerPlaylistSnapshot {
+                MmrPlaylistSnapshot {
                     name: String::new(),
                     rating: value,
                     matches: None,
@@ -794,6 +812,62 @@ mod tests {
                     egui::CentralPanel::default().show(root, |ui| season_rewards(ui, rewards));
                 });
             assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == expected)), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn stickiness_boundaries() {
+        for (sigma, expected) in [
+            (3000, "High"),
+            (3001, "Medium"),
+            (4000, "Medium"),
+            (4001, "Low"),
+        ] {
+            assert_eq!(stickiness_level(sigma).0, expected);
+        }
+    }
+
+    #[test]
+    fn stickiness_labels_every_playlist_including_ties() {
+        let ctx = egui::Context::default();
+        let mut renderer = crate::ui::review_renderer::ReviewRenderer::default();
+        let mut ratings = snapshot(1100);
+        ratings.sigma_milli = [(10, 2000), (11, 2000), (13, 3500), (27, 8000)].into();
+        let size = [400., 240.];
+        for frame in 0..3 {
+            let output = crate::ui::review_renderer::run_ui(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        crate::ui::common::settings_style(ui);
+                        stickiness_table(ui, stickiness_rows(&ratings));
+                        assert!(ui.min_rect().right() <= size[0]);
+                    });
+                },
+            );
+            if frame == 2 {
+                let labels: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| {
+                        if let egui::epaint::Shape::Text(text) = &shape.shape {
+                            Some(text.galley.text())
+                        } else {
+                            None
+                        }
+                    })
+                    .filter(|label| matches!(*label, "High" | "Medium" | "Low"))
+                    .collect();
+                assert_eq!(labels, ["High", "High", "Medium", "Low"]);
+            }
+            let path = std::env::var_os("RL_VIEWER_PREVIEW")
+                .filter(|_| frame == 2)
+                .map(|dir| std::path::Path::new(&dir).join("stickiness.png"));
+            renderer.capture(&ctx, &output, size, path.as_deref());
         }
     }
 

@@ -1,4 +1,4 @@
-use crate::mmr::TrackerSnapshot;
+use crate::mmr::MmrSnapshot;
 use crate::session::SessionMode;
 use crate::state::{
     AppState, LocalMmrState, LocalPlayerIdentity, MmrState, PlayerInfo, standard_team,
@@ -100,7 +100,7 @@ pub(super) fn preview_lobby_players(state: &Arc<AppState>) -> Vec<PlayerInfo> {
     lobby_players
 }
 
-fn preview_mmr(rating: i32, tier_name: &str) -> TrackerSnapshot {
+fn preview_mmr(rating: i32, tier_name: &str) -> MmrSnapshot {
     let mut playlists = HashMap::new();
 
     // Dynamic mapping for 1v1 tier name based on its rating
@@ -121,7 +121,7 @@ fn preview_mmr(rating: i32, tier_name: &str) -> TrackerSnapshot {
 
     playlists.insert(
         10,
-        crate::mmr::TrackerPlaylistSnapshot {
+        crate::mmr::MmrPlaylistSnapshot {
             name: "Ranked Duel 1v1".to_string(),
             rating: one_v_one_rating,
             matches: Some(30),
@@ -130,7 +130,7 @@ fn preview_mmr(rating: i32, tier_name: &str) -> TrackerSnapshot {
     );
     playlists.insert(
         11,
-        crate::mmr::TrackerPlaylistSnapshot {
+        crate::mmr::MmrPlaylistSnapshot {
             name: "Ranked Doubles 2v2".to_string(),
             rating,
             matches: Some(120),
@@ -139,7 +139,7 @@ fn preview_mmr(rating: i32, tier_name: &str) -> TrackerSnapshot {
     );
     playlists.insert(
         13,
-        crate::mmr::TrackerPlaylistSnapshot {
+        crate::mmr::MmrPlaylistSnapshot {
             name: "Ranked Standard 3v3".to_string(),
             rating: rating - 80,
             matches: Some(50),
@@ -148,7 +148,7 @@ fn preview_mmr(rating: i32, tier_name: &str) -> TrackerSnapshot {
     );
     playlists.insert(
         27,
-        crate::mmr::TrackerPlaylistSnapshot {
+        crate::mmr::MmrPlaylistSnapshot {
             name: "Ranked Hoops".to_string(),
             rating: rating - 35,
             matches: Some(40),
@@ -157,14 +157,14 @@ fn preview_mmr(rating: i32, tier_name: &str) -> TrackerSnapshot {
     );
     playlists.insert(
         29,
-        crate::mmr::TrackerPlaylistSnapshot {
+        crate::mmr::MmrPlaylistSnapshot {
             name: "Ranked Dropshot".to_string(),
             rating: rating - 55,
             matches: Some(25),
             tier_name: tier_name.to_string(),
         },
     );
-    TrackerSnapshot {
+    MmrSnapshot {
         playlists,
         peak_rating: None,
         last_updated: None,
@@ -457,6 +457,12 @@ fn render_lobby_player_row(
         overlay_player_text_color()
     };
 
+    let summary = if config.history_enabled && !is_local && !player.is_bot {
+        history_summary_for_player(player, history_summaries)
+    } else {
+        None
+    };
+    let badge = summary.filter(|_| config.lobby_history_indicators_enabled);
     if config.lobby_display_mode == crate::state::LobbyDisplayMode::Compact {
         render_compact_row(
             ui,
@@ -469,7 +475,7 @@ fn render_lobby_player_row(
             scale,
             content_width,
             team_color,
-            history_summaries,
+            badge,
         );
     } else {
         render_expanded_row_v2(
@@ -484,8 +490,26 @@ fn render_lobby_player_row(
             scale,
             content_width,
             team_color,
-            history_summaries,
+            badge,
         );
+    }
+    if config.lobby_notes_enabled
+        && let Some(summary) = summary
+        && !summary.note.is_empty()
+    {
+        ui.horizontal(|ui| {
+            ui.set_max_width(content_width);
+            ui.add_space(19.0 * scale);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("Note · {}", summary.note))
+                        .size(12.0 * scale)
+                        .color(egui::Color32::from_rgb(255, 215, 145)),
+                )
+                .truncate()
+                .show_tooltip_when_elided(false),
+            );
+        });
     }
 }
 
@@ -501,7 +525,7 @@ fn render_compact_row(
     scale: f32,
     content_width: f32,
     team_color: egui::Color32,
-    history_summaries: Option<&HashMap<String, crate::history::PlayerHistorySummary>>,
+    badge: Option<&crate::history::PlayerHistorySummary>,
 ) {
     let accent_width = 3.0 * scale;
     let row_height = 18.0 * scale;
@@ -540,9 +564,7 @@ fn render_compact_row(
                 }
             }
 
-            if !is_local
-                && let Some(summary) = history_summary_for_player(player, history_summaries)
-            {
+            if let Some(summary) = badge {
                 render_history_badge(ui, summary, scale);
             }
         });
@@ -586,7 +608,7 @@ fn render_expanded_row_v2(
     scale: f32,
     content_width: f32,
     team_color: egui::Color32,
-    history_summaries: Option<&HashMap<String, crate::history::PlayerHistorySummary>>,
+    badge: Option<&crate::history::PlayerHistorySummary>,
 ) {
     let accent_width = 3.0 * scale;
     let accent_height = 32.0 * scale;
@@ -627,9 +649,7 @@ fn render_expanded_row_v2(
                     if is_local {
                         render_you_badge(ui, scale);
                     }
-                    if !is_local
-                        && let Some(summary) = history_summary_for_player(player, history_summaries)
-                    {
+                    if let Some(summary) = badge {
                         render_history_badge(ui, summary, scale);
                     }
                 });
@@ -907,7 +927,7 @@ pub(super) struct MmrLeader {
 }
 
 fn current_rating(
-    snapshot: &TrackerSnapshot,
+    snapshot: &MmrSnapshot,
     playlist: i32,
     config: &crate::state::Config,
 ) -> Option<i32> {
@@ -925,7 +945,7 @@ fn current_rating(
 impl MmrLeader {
     pub(super) fn matches(
         self,
-        snapshot: Option<&TrackerSnapshot>,
+        snapshot: Option<&MmrSnapshot>,
         config: &crate::state::Config,
     ) -> bool {
         snapshot.and_then(|s| current_rating(s, self.playlist, config)) == Some(self.rating)
@@ -935,7 +955,7 @@ impl MmrLeader {
 pub(super) fn mmr_leader<'a>(
     config: &crate::state::Config,
     mode: SessionMode,
-    snapshots: impl Iterator<Item = &'a TrackerSnapshot>,
+    snapshots: impl Iterator<Item = &'a MmrSnapshot>,
 ) -> Option<MmrLeader> {
     if !config.show_mmr_crown {
         return None;
@@ -994,7 +1014,7 @@ impl RankDisplay<'_> {
 }
 
 pub(super) fn select_display_rank(
-    mmr: Option<&TrackerSnapshot>,
+    mmr: Option<&MmrSnapshot>,
     session_mode: SessionMode,
     player_count: usize,
     show_peak_rank: bool,
@@ -1024,10 +1044,10 @@ pub(super) fn select_display_rank(
 }
 
 fn select_lobby_playlist(
-    mmr: Option<&TrackerSnapshot>,
+    mmr: Option<&MmrSnapshot>,
     session_mode: SessionMode,
     player_count: usize,
-) -> Option<&crate::mmr::TrackerPlaylistSnapshot> {
+) -> Option<&crate::mmr::MmrPlaylistSnapshot> {
     let snapshot = mmr?;
 
     if let Some(target_id) =
@@ -1057,7 +1077,7 @@ fn playlist_id_from_player_count(player_count: usize) -> Option<i32> {
     }
 }
 
-fn best_playlist(mmr: Option<&TrackerSnapshot>) -> Option<&crate::mmr::TrackerPlaylistSnapshot> {
+fn best_playlist(mmr: Option<&MmrSnapshot>) -> Option<&crate::mmr::MmrPlaylistSnapshot> {
     mmr?.playlists
         .iter()
         .filter(|entry| *entry.0 != 0 && !entry.1.tier_name.is_empty())
@@ -1066,7 +1086,7 @@ fn best_playlist(mmr: Option<&TrackerSnapshot>) -> Option<&crate::mmr::TrackerPl
 }
 
 #[allow(dead_code)]
-fn best_rank(mmr: Option<&TrackerSnapshot>) -> Option<(String, i32)> {
+fn best_rank(mmr: Option<&MmrSnapshot>) -> Option<(String, i32)> {
     let playlist = best_playlist(mmr)?;
     Some((playlist.tier_name.clone(), playlist.rating))
 }
@@ -1264,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_rank_lookup_is_visible_in_both_lobby_layouts() {
+    fn failed_rank_lookup_and_player_note_are_visible_in_both_lobby_layouts() {
         use crate::state::{Config, LobbyDisplayMode};
         use crate::ui::review_renderer::{ReviewRenderer, run_ui};
 
@@ -1289,6 +1309,14 @@ mod tests {
             mmr: Some(preview_mmr(1480, "Grand Champion I Div IV")),
             ..player("Teammate", "Epic|789|0", "Epic")
         };
+        let history = HashMap::from([(
+            "epic:epic|456|0".into(),
+            crate::history::PlayerHistorySummary {
+                note: "Watch the kickoff".into(),
+                games_against: 1,
+                ..Default::default()
+            },
+        )]);
         let players = [local, teammate, opponent];
         for (mode, filename) in [
             (LobbyDisplayMode::Compact, "rank-failure-compact.png"),
@@ -1297,11 +1325,13 @@ mod tests {
             let config = Config {
                 show_lobby_ranks: true,
                 lobby_display_mode: mode,
+                history_enabled: true,
+                lobby_notes_enabled: true,
                 ..Default::default()
             };
             let ctx = egui::Context::default();
             egui_extras::install_image_loaders(&ctx);
-            let size = [420.0, 240.0];
+            let size = [420.0, 290.0];
             let mut renderer = ReviewRenderer::default();
             let frame = || {
                 let input = egui::RawInput {
@@ -1319,7 +1349,7 @@ mod tests {
                             None,
                             &state.mmr,
                             SessionMode::Twos,
-                            None,
+                            Some(&history),
                             Some(1.0),
                         );
                     });
@@ -1334,7 +1364,12 @@ mod tests {
                 LobbyDisplayMode::Compact => "IV",
                 LobbyDisplayMode::Expanded => "Grand Champion I Div IV",
             };
-            for expected in [RANK_LOOKUP_FAILED, "MMR 944", division] {
+            for expected in [
+                RANK_LOOKUP_FAILED,
+                "MMR 944",
+                division,
+                "Note · Watch the kickoff",
+            ] {
                 assert!(output.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == expected)
                 }), "missing lobby label in {filename}: {expected}");
@@ -1417,14 +1452,14 @@ mod tests {
         let mut playlists = HashMap::new();
         playlists.insert(
             11,
-            crate::mmr::TrackerPlaylistSnapshot {
+            crate::mmr::MmrPlaylistSnapshot {
                 name: "Ranked Doubles 2v2".to_string(),
                 rating: 1234,
                 matches: Some(20),
                 tier_name: "Champion II".to_string(),
             },
         );
-        let mmr = TrackerSnapshot {
+        let mmr = MmrSnapshot {
             playlists,
             peak_rating: None,
             last_updated: None,
@@ -1450,7 +1485,7 @@ mod tests {
         let mut playlists = HashMap::new();
         playlists.insert(
             11,
-            crate::mmr::TrackerPlaylistSnapshot {
+            crate::mmr::MmrPlaylistSnapshot {
                 name: "Ranked Doubles 2v2".to_string(),
                 rating: 1420,
                 matches: Some(40),
@@ -1461,7 +1496,7 @@ mod tests {
             .mmr
             .local_mmr
             .store(Arc::new(crate::state::LocalMmrState {
-                current: Some(TrackerSnapshot {
+                current: Some(MmrSnapshot {
                     playlists,
                     peak_rating: None,
                     last_updated: None,
@@ -1518,7 +1553,7 @@ mod tests {
         // 1v1
         playlists.insert(
             10,
-            crate::mmr::TrackerPlaylistSnapshot {
+            crate::mmr::MmrPlaylistSnapshot {
                 name: "Ranked Duel 1v1".to_string(),
                 rating: 800,
                 matches: Some(10),
@@ -1528,7 +1563,7 @@ mod tests {
         // 2v2
         playlists.insert(
             11,
-            crate::mmr::TrackerPlaylistSnapshot {
+            crate::mmr::MmrPlaylistSnapshot {
                 name: "Ranked Doubles 2v2".to_string(),
                 rating: 1200,
                 matches: Some(15),
@@ -1538,7 +1573,7 @@ mod tests {
         // Hoops
         playlists.insert(
             27,
-            crate::mmr::TrackerPlaylistSnapshot {
+            crate::mmr::MmrPlaylistSnapshot {
                 name: "Ranked Hoops".to_string(),
                 rating: 950,
                 matches: Some(20),
@@ -1548,7 +1583,7 @@ mod tests {
         // Dropshot
         playlists.insert(
             29,
-            crate::mmr::TrackerPlaylistSnapshot {
+            crate::mmr::MmrPlaylistSnapshot {
                 name: "Ranked Dropshot".to_string(),
                 rating: 875,
                 matches: Some(8),
@@ -1558,7 +1593,7 @@ mod tests {
         // Casual (ID 0) with a higher rating
         playlists.insert(
             0,
-            crate::mmr::TrackerPlaylistSnapshot {
+            crate::mmr::MmrPlaylistSnapshot {
                 name: "Un-Ranked".to_string(),
                 rating: 2000,
                 matches: Some(50),
@@ -1566,7 +1601,7 @@ mod tests {
             },
         );
 
-        let mmr = TrackerSnapshot {
+        let mmr = MmrSnapshot {
             playlists,
             peak_rating: None,
             last_updated: None,
@@ -1607,7 +1642,7 @@ mod tests {
 
     #[test]
     fn peak_rank_uses_tracker_peak_and_labels_current_fallback() {
-        let mut mmr = TrackerSnapshot::default();
+        let mut mmr = MmrSnapshot::default();
         for (id, rank, rating) in [
             (0, "Unranked", 2200),
             (10, "Diamond III", 950),
@@ -1617,7 +1652,7 @@ mod tests {
         ] {
             mmr.playlists.insert(
                 id,
-                crate::mmr::TrackerPlaylistSnapshot {
+                crate::mmr::MmrPlaylistSnapshot {
                     name: format!("Playlist {id}"),
                     rating,
                     matches: Some(10),

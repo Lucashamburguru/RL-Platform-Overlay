@@ -145,22 +145,26 @@ pub fn start_metadata_scan(state: Arc<AppState>, folder: String) {
             let state_for_scan = state.clone();
             let scan_folder_path = folder.clone();
             let result = tokio::task::spawn_blocking(move || {
-                scan_folder(&state_for_scan, &scan_folder_path)
+                let snapshot = scan_folder(&state_for_scan, &scan_folder_path);
+                let status = if snapshot.failed == 0 {
+                    format!("Metadata ready: {} local replays parsed", snapshot.parsed)
+                } else {
+                    format!(
+                        "Metadata ready: {} parsed, {} failed",
+                        snapshot.parsed, snapshot.failed
+                    )
+                };
+                state_for_scan
+                    .replays
+                    .metadata_cache
+                    .store(Arc::new(snapshot));
+                refresh_merged_metadata_cache(&state_for_scan);
+                status
             })
             .await;
 
             match result {
-                Ok(snapshot) => {
-                    let status = if snapshot.failed == 0 {
-                        format!("Metadata ready: {} local replays parsed", snapshot.parsed)
-                    } else {
-                        format!(
-                            "Metadata ready: {} parsed, {} failed",
-                            snapshot.parsed, snapshot.failed
-                        )
-                    };
-                    state.replays.metadata_cache.store(Arc::new(snapshot));
-                    refresh_merged_metadata_cache(&state);
+                Ok(status) => {
                     if let Ok(mut lock) = state.replays.metadata_status.lock() {
                         *lock = status;
                     }
@@ -202,7 +206,35 @@ pub fn start_metadata_scan(state: Arc<AppState>, folder: String) {
 pub(crate) fn refresh_merged_metadata_cache(state: &AppState) {
     let local = state.replays.metadata_cache.load();
     let cloud = state.replays.cloud_metadata_cache.load();
-    let mut merged = (**local).clone();
+    let merged = merge_metadata(&local, &cloud);
+    publish_merge(state, &local, &cloud, merged);
+}
+
+// Each source update schedules its own rebuild. Discard a late build if
+// either input was replaced, including when the cloud account was cleared.
+fn publish_merge(
+    state: &AppState,
+    local: &Arc<ReplayMetadataSnapshot>,
+    cloud: &Arc<HashMap<String, ReplayMetadataEntry>>,
+    merged: ReplayMetadataSnapshot,
+) {
+    let _publication = state
+        .replays
+        .publication
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if Arc::ptr_eq(local, &state.replays.metadata_cache.load())
+        && Arc::ptr_eq(cloud, &state.replays.cloud_metadata_cache.load())
+    {
+        state.replays.merged_metadata_cache.store(Arc::new(merged));
+    }
+}
+
+fn merge_metadata(
+    local: &ReplayMetadataSnapshot,
+    cloud: &HashMap<String, ReplayMetadataEntry>,
+) -> ReplayMetadataSnapshot {
+    let mut merged = local.clone();
 
     let local_names: HashMap<_, _> = local
         .entries
@@ -238,7 +270,7 @@ pub(crate) fn refresh_merged_metadata_cache(state: &AppState) {
         };
         merged.entries.insert(entry.filename.clone(), entry);
     }
-    state.replays.merged_metadata_cache.store(Arc::new(merged));
+    merged
 }
 
 /// Fill display fields without replacing local parse errors or file fingerprints.
@@ -430,17 +462,21 @@ fn read_replay_header_prefix(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn validate_replay_file_strict(path: &Path) -> Result<(), String> {
-    let metadata =
-        fs::metadata(path).map_err(|error| format!("Could not inspect replay file: {error}"))?;
-    if metadata.len() > MAX_STRICT_REPLAY_BYTES as u64 {
-        return Err(format!(
-            "Replay exceeds the {} MiB validation limit.",
-            MAX_STRICT_REPLAY_BYTES / (1024 * 1024)
-        ));
+pub(crate) fn read_replay_for_validation(path: &Path) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|error| format!("Could not open replay: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STRICT_REPLAY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read replay: {error}"))?;
+    if bytes.len() > MAX_STRICT_REPLAY_BYTES {
+        return Err("Replay exceeds the validation limit. Kept the local file.".into());
     }
-    let bytes = fs::read(path).map_err(|error| format!("Could not read replay file: {error}"))?;
-    validate_replay_bytes_strict(&bytes)
+    Ok(bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_replay_file_strict(path: &Path) -> Result<(), String> {
+    validate_replay_bytes_strict(&read_replay_for_validation(path)?)
 }
 
 /// Validates the complete replay container and both section CRCs without
@@ -872,6 +908,32 @@ mod tests {
         ] {
             assert!(normalized_replay_id(value).is_none());
         }
+    }
+
+    #[test]
+    fn late_merge_cannot_replace_new_source_or_resurrect_previous_account() {
+        let state = AppState::new();
+        let local = state.replays.metadata_cache.load_full();
+        let old = state.replays.cloud_metadata_cache.load_full();
+        let stale = merge_metadata(&local, &old);
+        let cloud = Arc::new(HashMap::from([(
+            "cloud".into(),
+            ReplayMetadataEntry {
+                filename: "cloud".into(),
+                ..Default::default()
+            },
+        )]));
+        state.replays.cloud_metadata_cache.store(cloud.clone());
+        refresh_merged_metadata_cache(&state);
+        publish_merge(&state, &local, &old, stale);
+        assert!(
+            merged_metadata_snapshot(&state)
+                .entries
+                .contains_key("cloud")
+        );
+        state.update_config(|config| config.ballchasing_api_key = "different".into());
+        publish_merge(&state, &local, &cloud, merge_metadata(&local, &cloud));
+        assert!(merged_metadata_snapshot(&state).entries.is_empty());
     }
 
     #[test]

@@ -317,7 +317,7 @@ fn run_mmr_provider_debug(state: Arc<AppState>, platform: String, player_name_or
     }
 
     tokio::spawn(async move {
-        let player = crate::mmr::TrackerPlayer {
+        let player = crate::mmr::MmrPlayer {
             platform: platform.clone(),
             player_name: player_name_or_id.clone(),
             player_id: player_name_or_id.clone(),

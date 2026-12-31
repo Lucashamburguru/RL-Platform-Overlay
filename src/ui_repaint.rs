@@ -1,4 +1,6 @@
 use eframe::egui;
+#[cfg(target_os = "linux")]
+use smithay_client_toolkit::reexports::calloop::LoopSignal;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -11,9 +13,30 @@ pub(crate) struct UiRepaintSignal {
     // The app owns the strong handle. Keeping only a weak handle here avoids
     // a cycle through deferred viewport callbacks that capture AppState.
     context: Mutex<Weak<egui::Context>>,
+    #[cfg(target_os = "linux")]
+    wayland_hud: Mutex<Weak<LoopSignal>>,
 }
 
 impl UiRepaintSignal {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_wayland_hud(&self, signal: LoopSignal) -> Arc<LoopSignal> {
+        let handle = Arc::new(signal);
+        *self.wayland_hud.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&handle);
+        handle
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wake_wayland_hud(&self) {
+        if let Some(signal) = self
+            .wayland_hud
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+        {
+            signal.wakeup();
+        }
+    }
+
     pub(crate) fn bind(&self, context: &egui::Context) -> Arc<egui::Context> {
         let handle = Arc::new(context.clone());
         *self.context.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&handle);

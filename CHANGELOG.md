@@ -6,6 +6,38 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+The Windows build for version 0.1.69 failed. This release includes the changes from that version.
+
+### Added
+
+- To show player notes on the lobby HUD, open **History**. Expand **History settings & maintenance**. Select **Record completed matches** and **Show player notes in lobby**. The compact and expanded layouts show one line below each player with a saved note. The app hides notes by default.
+- The lobby HUD and dashboard show rank divisions when the rank service supplies them. The compact HUD uses Roman numerals.
+- A gold crown identifies each player with the highest known MMR in the current playlist. Clear **Show MMR Crown** to hide it.
+- The app shows ranked 4v4 ratings.
+- **Session** shows your season reward level and the number of wins toward the next level. A message tells you if the rank service supplies no progress data.
+- Open **How sticky is my MMR?** in **Session** to see **High**, **Medium** or **Low** stickiness for each ranked playlist with a Sigma value. A lower Sigma means higher stickiness.
+- In the replay viewer, use **View options** to show boost meters above cars. You can also show where a car was demolished and where the player returned.
+
+### Changed
+
+- The app can get ranks for up to eight lobby players in one request. It uses saved results when possible. If a result is missing, the app can request it separately.
+- If the rank service denies access or limits requests, the app waits one minute before it requests more lobby ranks.
+- The app checks folders and replay files in the background. It also checks the local upload record in the background.
+- The app uses updated libraries to display local times, check fonts and load images.
+
+### Fixed
+
+- On Linux with Wayland, the HUD can show or hide on the next available frame when you press or release the HUD key or controller button.
+- The replay camera can follow a player who returns in a new car. The player list uses numbers to distinguish players with the same name.
+- When you change the Ballchasing API key, the app clears the old cloud list. The **Replays** page starts a new sync when you finish the edit. The local upload record stays on this device.
+- An earlier scan or sync cannot replace newer results in **Replay Library**. If you cancel an upload, the app can finish recording a successful transfer to prevent a duplicate upload.
+- Before a download moves a damaged replay aside, the app checks the file again. If the file changed, is too large or cannot be read, the app stops the batch and keeps the file.
+- Hoops replay repair skips a file that changed or disappeared during repair. **Restore Backups** can restore a missing file.
+- **Item Swapper** keeps existing recovery files. It checks for changes before it replaces a file or reverses a swap.
+- Old player history results no longer appear after a lobby change or after you hide player history.
+- When you edit settings, the app keeps changes that it made to other settings during your edit.
+- The Windows build test for the Stats API now reads the full connection request. It checks each match event before it sends the next event.
+
 ---
 
 ## [0.1.69] - 2026-12-22

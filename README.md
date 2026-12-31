@@ -125,10 +125,12 @@ every five minutes while the tab is open or reminders are enabled. Use
   wins toward the next tier. If the service omits the counters, it shows
   **No season reward progress reported yet**. Try **Refresh MMR** after a ranked match.
   The mode filter does not change account progress.
-- **How sticky is my MMR?** in **Session** compares Sigma across your ranked
-  playlists. Lower Sigma means less uncertainty and generally smaller rating
-  changes. The comparison uses your own playlists. It cannot predict the exact
-  change after a match. Use **Refresh MMR** to update both readings.
+- **How sticky is my MMR?** in **Session** shows a level for each ranked
+  playlist with a Sigma value. **High** means Sigma is at most 3.000.
+  **Medium** means it is above 3.000 and at most 4.000. **Low** means it is
+  above 4.000. These are estimates for the overlay. Higher stickiness usually
+  means smaller rating changes. The matchup also matters. Use **Refresh MMR**
+  to update the values.
 - **Second-monitor dashboard:** Use a larger display of lobby and session data
   on another monitor.
 - **Panel positions:** Move the panels to the positions you want. During a
@@ -139,6 +141,9 @@ every five minutes while the tab is open or reminders are enabled. Use
   **Save note**. Search saved text or select **With notes**. Empty the editor
   and select **Delete note** to remove a note. Notes follow the player's
   account across name changes and stay in the local History database.
+  To see a one-line preview below each player in the compact or expanded lobby
+  overlay, enable **History → History settings & maintenance → Show player notes in lobby**.
+  This option is off by default. Anyone watching your overlay can read the preview.
   **Clear History** deletes all saved notes along with encounters.
 - **Familiar-player notices:** Enable brief match-start notices in History
   settings to see players you have met in completed matches.
@@ -201,21 +206,27 @@ every five minutes while the tab is open or reminders are enabled. Use
   supported movement data cannot play.
 
 - **Download a batch** in **Replay Library**. Set a replay folder and API key
-  in **Uploader**, then select **Sync Cloud**. Switch to **Compact**. Check individual cloud matches
+  in **Uploader**, then open **Replay Library** and select **Sync Cloud**.
+  Switch to **Compact**. Check individual cloud matches
   or use **Select missing** and **Download selected** for the current filter.
   The library requests one copy per missing match. You can also paste several
   Ballchasing replay links or IDs into **Uploader**, separated by commas or lines.
   Files download one at a time. **Stop after current** keeps completed files.
   **Retry remaining** retries failures and unfinished files after any cooldown.
   The pending list lasts until you start another batch or exit the app.
+  If a local replay is corrupt, the app checks it again before moving it
+  aside. A changed or unreadable file stops the batch and stays in place.
 - **Ballchasing:** Upload, download, and organize replays through ballchasing.com.
   Automatic uploads check uncached files modified in the last 15 minutes at
   startup and after matches. Use bulk upload to send older replays.
   Turning off auto-upload stops pending automatic uploads. Changing the API key,
   visibility, or replay folder stops pending uploads in both modes. A request
-  already sent can still complete.
+  already sent can still complete. Changing the API key clears the cloud
+  listing. The Replays page starts a new sync when you finish editing the key.
+  The local upload record stays on this device across key changes.
 - **Hoops replay repair:** Repair supported legacy Hoops replays. The app makes
-  a backup before it changes the replay. **Restore Backups** restores missing
+  a backup before it changes the replay. If the original changes or disappears
+  during repair, the app skips replacement. **Restore Backups** restores missing
   files and replaces only matching repairs. If a replay has changed, the app
   keeps both files. Move the changed replay aside to restore the backup.
 

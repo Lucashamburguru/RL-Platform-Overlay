@@ -25,6 +25,7 @@ pub mod match_events;
 mod mmr;
 mod mmr_service;
 pub mod network;
+mod rank_playlists;
 pub mod session;
 mod setup;
 pub mod state;

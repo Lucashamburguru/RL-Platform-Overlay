@@ -49,16 +49,41 @@ anti-cheat policy.
 
 Most long-running I/O uses Tokio tasks. Global keyboard and controller listeners and the config writer use dedicated OS threads because their libraries or blocking behavior are better isolated there.
 
-## Replay downloads
+## Replay library and downloads
+
+Local scans and cloud sync build the merged library on blocking workers.
+Publication checks both source snapshots under the replay publication lock.
+Changing the trimmed API key advances the account generation, discards the
+cloud listing and makes the next automatic sync eligible. Only an accepted
+sync consumes that attempt. An obsolete sync stops paging and cannot publish
+cloud metadata. The SQLite upload ledger remains device-wide for duplicate
+detection. A sync checks its generation again before committing remote rows.
+Library rows are cached against the actual ledger and metadata snapshots.
+
+Replay validation, hashing and ledger queries run off the async executor.
+The ledger writer keeps the per-content claim through the database write,
+including when the awaiting task is cancelled.
+
+### Downloads
 
 Single and batch downloads share a worker, a maintenance read lock and an
 in-memory request history. The worker spaces requests by at least 1.1 seconds,
 allows 200 per rolling hour and honors HTTP 429 cooldowns. The limits are
 conservative across [Ballchasing account tiers](https://ballchasing.com/doc/_api).
 A file request has a 180-second total timeout and a 60-second read timeout.
-The worker validates the replay, publishes it without overwriting a new file,
+The worker compares the content hashes of invalid local files before quarantine.
+An unreadable, oversized or changed destination stops the batch. The worker
+validates the downloaded replay, publishes it without overwriting a new file,
 and records the remote content hash for upload deduplication. A changed key
 or destination stops the batch. Retry state is local to the running app.
+
+### File replacement
+
+Hoops repair and restore stage a unique file beside the replay, flush it and
+check the current contents against the expected input before replacement.
+Only restore can recreate a missing file. The [item swap transaction](../src/item_swapper/transaction.rs)
+checks each target again before installation and rollback. An existing
+`upk.swap-previous` recovery file blocks installation and stays intact.
 
 ## Local replay dashboard
 
@@ -137,6 +162,14 @@ installations/replay folders require selection rather than choosing a newest fil
 
 [`src/network.rs`](../src/network.rs) routes parsed events and publishes resulting state. [`src/session.rs`](../src/session.rs) owns session-oriented rules such as match start/reset, clock and score updates, mode records, streaks, early leaves, results, and replay exclusion.
 
+The [lobby rank scheduler](../src/mmr/lobby.rs) owns cache expiry, batch
+selection and retries. Batch and individual lookups share a one-minute
+cooldown for HTTP 401, 403 and 429 responses. A partial batch allows individual
+lookups and delays another batch for 30 seconds. Provider selection stays
+explicit. The [ranked playlist table](../src/rank_playlists.rs) maps provider
+IDs to names and canonical live modes, including legacy ratings that have no
+live selection.
+
 The Session page reads an in-memory match list shared across session snapshots.
 The network handler appends one anonymous result when the HUD match counter
 advances. Personal stats come from the matching retained roster only. The tab
@@ -186,6 +219,13 @@ The synchronization strategy matches the data shape:
 - Atomic booleans and integers represent small flags and counters.
 - `ArcSwap<T>` publishes immutable, read-heavy snapshots such as configuration, players, session state, MMR results, and progress models.
 - Mutexes protect compound mutable coordinators, queues, SQLite ownership, bounded logs, and status text.
+- Settings rendering edits a draft without holding a lock. At commit, edited
+  fields override the latest values and untouched fields retain concurrent
+  changes. Directory checks run in the background with one outstanding check
+  per field and a ten-second cache for the same path.
+- Lobby history queries capture both a request generation and a database
+  revision. A newer request, a lobby reset or a visibility setting change
+  invalidates older results.
 - Configuration changes are serialized by `config_update_mutex`, published through `ArcSwap`, assigned a revision, and sent to a dedicated writer thread. The writer coalesces pending revisions and atomically replaces the TOML file using a flushed temporary file.
 
 The UI must not perform network or long-running filesystem work in the render loop. UI actions publish configuration or start background work, and completion is returned through state snapshots/status values.
@@ -227,7 +267,9 @@ The surface uses `Layer::Overlay`, all four output anchors, exclusive zone `-1`,
 keyboard interactivity `None`, and an empty pointer input region. The compositor
 chooses the output unless `RL_OVERLAY_WAYLAND_OUTPUT` names an available connector.
 Compositor configure events determine logical size; integer surface scale determines
-buffer size. Drawing is limited to roughly 30 Hz and gated by compositor frame
+buffer size. Regular updates run at up to roughly 30 Hz. Keyboard and controller
+HUD events wake the Wayland event loop directly. A change in lobby visibility
+bypasses the regular frame interval. All draws still wait for compositor frame
 callbacks. Settings, layout mode, stop, and dashboard-only mode destroy the EGL
 resources and layer surface. Recreating the surface also creates a fresh egui
 context so its texture atlas is uploaded to the new painter.
@@ -273,7 +315,9 @@ On non-Windows systems, the launched primary viewport uses the platform's fullsc
   Imports validate size, schema version, finite scales and positions before
   application. An import adds a saved profile; applying it is a separate action.
 - `history.sqlite3` stores optional match/player encounter history and uses versioned migrations plus corruption recovery.
-  The History page alone loads player notes. The local SQLite table links each
+  The History page loads full player notes. When lobby notes are enabled, the
+  background lobby query also loads notes for roster accounts and collapses
+  whitespace for single-line display. The local SQLite table links each
   note to a player row with cascading deletion. A background transaction checks
   the account, row ID and prior text before applying an edit.
 - `replays.sqlite3` stores normalized replay upload membership, content hashes, remote IDs, file fingerprints, and timestamps. Automatic and bulk uploads share a content-keyed coordinator and publish a revisioned in-memory ledger snapshot for the UI.

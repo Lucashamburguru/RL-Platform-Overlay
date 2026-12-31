@@ -13,6 +13,7 @@ mod history;
 mod item_swapper;
 mod library_table;
 mod overlay;
+mod path_check;
 pub(super) mod replay_viewer;
 mod replays;
 mod session;

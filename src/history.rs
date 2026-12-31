@@ -1,5 +1,13 @@
+mod database;
 use crate::session::{MatchResult, SessionMode, SessionState};
 use crate::state::{AppState, NO_TEAM, PlayerInfo, PlayerKey, config_dir, standard_team};
+#[cfg(test)]
+use database::{
+    cleanup_local_history_rows, init_schema, is_corruption_error, migrate_database_platforms,
+};
+pub use database::{
+    initialize_database, initialize_database_at, initialize_database_at_with_recovery,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,7 +32,7 @@ pub enum HistoryError {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlayerHistorySummary {
     pub player_key: String,
-    // Populated only for the History page. Lobby snapshots never load notes.
+    // Populated only for the History page. Lobby snapshots omit the database ID.
     pub(crate) history_id: i64,
     pub(crate) note: String,
     pub name: String,
@@ -95,31 +103,7 @@ fn with_connection<F, T>(state: &AppState, f: F) -> Result<T, HistoryError>
 where
     F: FnOnce(&Connection) -> Result<T, HistoryError>,
 {
-    let mut guard = state
-        .history
-        .conn
-        .lock()
-        .map_err(|e| HistoryError::MutexPoisoned(e.to_string()))?;
-    if guard.is_none() {
-        match initialize_database_at_with_recovery(state.paths.config_dir.clone()) {
-            Ok((conn, recovery_message)) => {
-                *guard = Some(conn);
-                if let Some(message) = recovery_message
-                    && let Ok(mut status) = state.history.status.lock()
-                {
-                    *status = message;
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    if let Some(conn) = guard.as_ref() {
-        f(conn)
-    } else {
-        Err(HistoryError::ConfigDir(
-            "Database connection is missing".to_string(),
-        ))
-    }
+    with_connection_mut(state, |conn| f(conn))
 }
 
 fn with_connection_mut<F, T>(state: &AppState, f: F) -> Result<T, HistoryError>
@@ -153,54 +137,46 @@ where
     }
 }
 
-pub fn initialize_database() -> Result<Connection, HistoryError> {
-    let config_dir = config_dir().ok_or_else(|| {
-        HistoryError::ConfigDir("Could not resolve config directory.".to_string())
-    })?;
-    initialize_database_at(config_dir)
-}
-
-pub fn initialize_database_at(config_dir: PathBuf) -> Result<Connection, HistoryError> {
-    initialize_database_at_with_recovery(config_dir).map(|(conn, _)| conn)
-}
-
-pub fn initialize_database_at_with_recovery(
-    config_dir: PathBuf,
-) -> Result<(Connection, Option<String>), HistoryError> {
-    let path = config_dir.join("history.sqlite3");
-    match initialize_database_path(&path) {
-        Ok(conn) => Ok((conn, None)),
-        Err(error) if is_corruption_error(&error) && path.exists() => {
-            let corrupt_path = move_corrupt_database(&path)?;
-            let conn = initialize_database_path(&path)?;
-            Ok((
-                conn,
-                Some(format!(
-                    "History database was corrupt and was moved to {}. A fresh database was created.",
-                    corrupt_path.display()
-                )),
-            ))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn initialize_database_path(path: &std::path::Path) -> Result<Connection, HistoryError> {
-    let mut conn = open_connection_path(path.to_path_buf())?;
-    init_schema(&conn)?;
-    run_versioned_migrations(&mut conn)?;
-    Ok(conn)
+pub(crate) fn invalidate_lobby_history(state: &AppState) {
+    let mut generation = state
+        .history
+        .lobby_generation
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *generation += 1;
+    state
+        .history
+        .player_summaries
+        .store(Arc::new(HashMap::new()));
 }
 
 pub fn refresh_lobby_history(state: &Arc<AppState>) {
+    let request = {
+        let mut generation = state
+            .history
+            .lobby_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *generation += 1;
+        *generation
+    };
     let config = state.system.config.load();
     if !config.history_enabled
-        || (!config.lobby_history_indicators_enabled && !config.encounter_notices_enabled)
+        || (!config.lobby_history_indicators_enabled
+            && !config.encounter_notices_enabled
+            && !config.lobby_notes_enabled)
     {
-        state
+        let generation = state
             .history
-            .player_summaries
-            .store(Arc::new(HashMap::new()));
+            .lobby_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *generation == request {
+            state
+                .history
+                .player_summaries
+                .store(Arc::new(HashMap::new()));
+        }
         return;
     }
     drop(config);
@@ -219,30 +195,44 @@ pub fn refresh_lobby_history(state: &Arc<AppState>) {
     let revision = state.history.revision.load(Ordering::SeqCst);
     let run = move || {
         let result = load_summaries(&state_clone, &keys);
-        let _publication = state_clone
-            .history
-            .publication_mutex
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if revision != state_clone.history.revision.load(Ordering::SeqCst) {
-            return;
-        }
-        match result {
-            Ok(summaries) => {
-                state_clone
-                    .history
-                    .player_summaries
-                    .store(Arc::new(summaries));
-                set_status(&state_clone, "History ready.");
-            }
-            Err(error) => set_status(&state_clone, &format!("History error: {error}")),
-        }
+        publish_lobby_history(&state_clone, request, revision, result);
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn_blocking(run);
     } else {
         run();
     }
+}
+
+fn publish_lobby_history(
+    state: &Arc<AppState>,
+    request: u64,
+    revision: u64,
+    result: Result<HashMap<String, PlayerHistorySummary>, HistoryError>,
+) {
+    let publication = state
+        .history
+        .publication_mutex
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let generation = state
+        .history
+        .lobby_generation
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if request != *generation || revision != state.history.revision.load(Ordering::SeqCst) {
+        return;
+    }
+    let status = match result {
+        Ok(summaries) => {
+            state.history.player_summaries.store(Arc::new(summaries));
+            "History ready.".to_owned()
+        }
+        Err(error) => format!("History error: {error}"),
+    };
+    drop(generation);
+    drop(publication);
+    set_status(state, &status);
 }
 
 fn is_local_history_player(
@@ -439,12 +429,7 @@ pub fn load_all_player_summaries(
     with_connection(state, load_all_player_summaries_on_conn)
 }
 
-fn load_all_player_summaries_on_conn(
-    conn: &Connection,
-) -> Result<Vec<PlayerHistorySummary>, HistoryError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT
+const SUMMARY_COLUMNS: &str = "SELECT
                 p.player_key,
                 p.latest_name,
                 p.platform,
@@ -454,7 +439,13 @@ fn load_all_player_summaries_on_conn(
                 COALESCE(SUM(CASE WHEN mp.role = 'teammate' AND m.result = 'loss' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN mp.role = 'opponent' AND m.result = 'win' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN mp.role = 'opponent' AND m.result = 'loss' THEN 1 ELSE 0 END), 0),
-                p.last_seen_unix_ms,
+                p.last_seen_unix_ms";
+
+fn load_all_player_summaries_on_conn(
+    conn: &Connection,
+) -> Result<Vec<PlayerHistorySummary>, HistoryError> {
+    let mut stmt = conn.prepare(&format!(
+        "{SUMMARY_COLUMNS},
                 p.id,
                 COALESCE(n.note, '')
              FROM players p
@@ -464,7 +455,7 @@ fn load_all_player_summaries_on_conn(
              LEFT JOIN matches m ON m.id = mp.match_id
              GROUP BY p.id
              ORDER BY p.last_seen_unix_ms DESC, p.latest_name COLLATE NOCASE",
-        )?;
+    ))?;
 
     let rows = stmt.query_map([], |row| {
         let mut summary = player_history_summary_from_row(row)?;
@@ -568,6 +559,9 @@ pub(crate) fn start_save_note(
     let done = result.clone();
     tokio::task::spawn_blocking(move || {
         let saved = save_note(&state, id, &key, &expected, &text).map_err(|e| e.to_string());
+        if saved.is_ok() && state.system.config.load().lobby_notes_enabled {
+            refresh_lobby_history(&state);
+        }
         let _ = done.set(saved);
         state.request_ui_repaint();
     });
@@ -635,41 +629,47 @@ fn load_summaries(
         return Ok(HashMap::new());
     }
 
-    with_connection(state, |conn| {
-        let placeholders = vec!["?"; keys.len()].join(", ");
-        let sql = format!(
-            "SELECT
-                p.player_key,
-                p.latest_name,
-                p.platform,
-                COALESCE(SUM(CASE WHEN mp.role = 'teammate' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN mp.role = 'opponent' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN mp.role = 'teammate' AND m.result = 'win' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN mp.role = 'teammate' AND m.result = 'loss' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN mp.role = 'opponent' AND m.result = 'win' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN mp.role = 'opponent' AND m.result = 'loss' THEN 1 ELSE 0 END), 0),
-                p.last_seen_unix_ms
+    let config = state.system.config.load();
+    let notes = config.history_enabled && config.lobby_notes_enabled;
+    with_connection(state, |conn| load_summaries_on_conn(conn, keys, notes))
+}
+
+fn load_summaries_on_conn(
+    conn: &Connection,
+    keys: &[String],
+    notes: bool,
+) -> Result<HashMap<String, PlayerHistorySummary>, HistoryError> {
+    let placeholders = vec!["?"; keys.len()].join(", ");
+    let note_column = if notes {
+        ", (SELECT note FROM player_notes WHERE player_id = p.id)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "{SUMMARY_COLUMNS}{note_column}
              FROM players p
              JOIN match_players mp ON mp.player_id = p.id
                 AND mp.role IN ('teammate', 'opponent')
              LEFT JOIN matches m ON m.id = mp.match_id
              WHERE p.player_key IN ({placeholders})
              GROUP BY p.id"
-        );
+    );
 
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            rusqlite::params_from_iter(keys),
-            player_history_summary_from_row,
-        )?;
-
-        let mut summaries = HashMap::new();
-        for row in rows {
-            let summary = row?;
-            summaries.insert(summary.player_key.clone(), summary);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(keys), |row| {
+        let mut summary = player_history_summary_from_row(row)?;
+        if notes && let Some(note) = row.get::<_, Option<String>>(10)? {
+            summary.note = note.split_whitespace().collect::<Vec<_>>().join(" ");
         }
-        Ok(summaries)
-    })
+        Ok(summary)
+    })?;
+
+    let mut summaries = HashMap::new();
+    for row in rows {
+        let summary = row?;
+        summaries.insert(summary.player_key.clone(), summary);
+    }
+    Ok(summaries)
 }
 
 fn insert_completed_match<'a>(
@@ -766,183 +766,6 @@ fn insert_completed_match_on_conn<'a>(
     Ok(true)
 }
 
-fn open_connection_path(path: PathBuf) -> Result<Connection, HistoryError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let conn = Connection::open(path)?;
-    Ok(conn)
-}
-
-fn is_corruption_error(error: &HistoryError) -> bool {
-    match error {
-        HistoryError::Database(rusqlite::Error::SqliteFailure(sqlite_error, message)) => {
-            matches!(
-                sqlite_error.code,
-                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
-            ) || message
-                .as_deref()
-                .is_some_and(|message| message.to_ascii_lowercase().contains("not a database"))
-        }
-        _ => false,
-    }
-}
-
-fn move_corrupt_database(path: &std::path::Path) -> Result<PathBuf, HistoryError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| HistoryError::ConfigDir("History database path is invalid.".to_string()))?;
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or_default();
-    let corrupt_path = parent.join(format!("history.corrupt-{timestamp}.sqlite3"));
-    std::fs::rename(path, &corrupt_path)?;
-    Ok(corrupt_path)
-}
-
-fn init_schema(conn: &Connection) -> Result<(), HistoryError> {
-    conn.execute_batch(
-        "
-        PRAGMA foreign_keys = ON;
-        CREATE TABLE IF NOT EXISTS players (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            player_key TEXT NOT NULL UNIQUE,
-            latest_name TEXT NOT NULL,
-            platform TEXT NOT NULL,
-            primary_id TEXT NOT NULL,
-            first_seen_unix_ms INTEGER NOT NULL,
-            last_seen_unix_ms INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS player_notes (
-            player_id INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE,
-            note TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS matches (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            match_guid TEXT NOT NULL UNIQUE,
-            mode TEXT NOT NULL,
-            result TEXT NOT NULL,
-            blue_score INTEGER NOT NULL,
-            orange_score INTEGER NOT NULL,
-            local_team INTEGER NOT NULL,
-            ended_unix_ms INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS match_players (
-            match_id INTEGER NOT NULL,
-            player_id INTEGER NOT NULL,
-            team INTEGER NOT NULL,
-            role TEXT NOT NULL,
-            score INTEGER NOT NULL,
-            goals INTEGER NOT NULL,
-            saves INTEGER NOT NULL,
-            touches INTEGER NOT NULL,
-            demos INTEGER NOT NULL,
-            PRIMARY KEY (match_id, player_id),
-            FOREIGN KEY(match_id) REFERENCES matches(id) ON DELETE CASCADE,
-            FOREIGN KEY(player_id) REFERENCES players(id) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_match_players_player_id ON match_players(player_id);
-        CREATE INDEX IF NOT EXISTS idx_players_last_seen ON players(last_seen_unix_ms);
-        ",
-    )?;
-    Ok(())
-}
-
-fn run_versioned_migrations(conn: &mut Connection) -> Result<(), HistoryError> {
-    let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version < 1 {
-        migrate_database_platforms(conn)?;
-        cleanup_local_history_rows(conn)?;
-        conn.pragma_update(None, "user_version", 1_u32)?;
-    }
-    Ok(())
-}
-
-fn migrate_database_platforms(conn: &mut Connection) -> Result<(), HistoryError> {
-    let mut stmt = conn.prepare("SELECT id, player_key, platform, primary_id FROM players")?;
-    let mut rows = stmt.query([])?;
-    let mut updates = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let key: String = row.get(1)?;
-        let platform: String = row.get(2)?;
-        let primary_id: String = row.get(3)?;
-
-        let norm_platform = crate::stats_api_parser::format_platform(&platform);
-        let norm_key = format!(
-            "{}:{}",
-            norm_platform.to_lowercase(),
-            primary_id.to_lowercase()
-        );
-
-        if norm_platform != platform || norm_key != key {
-            updates.push((id, norm_key, norm_platform.to_string()));
-        }
-    }
-    drop(rows);
-    drop(stmt);
-
-    if updates.is_empty() {
-        return Ok(());
-    }
-
-    log::info!(
-        "Migrating {} history database players to normalized platforms...",
-        updates.len()
-    );
-
-    let tx = conn.transaction()?;
-    for (id, new_key, norm_platform) in updates {
-        let existing_id: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM players WHERE player_key = ?1 AND id != ?2",
-                params![&new_key, id],
-                |r| r.get(0),
-            )
-            .optional()?;
-
-        if let Some(target_id) = existing_id {
-            // Collision! Merge 'id' into 'target_id'.
-            tx.execute(
-                "DELETE FROM match_players 
-                 WHERE player_id = ?1 
-                   AND match_id IN (SELECT match_id FROM match_players WHERE player_id = ?2)",
-                params![id, target_id],
-            )?;
-
-            tx.execute(
-                "UPDATE match_players SET player_id = ?1 WHERE player_id = ?2",
-                params![target_id, id],
-            )?;
-
-            tx.execute("DELETE FROM players WHERE id = ?1", params![id])?;
-        } else {
-            tx.execute(
-                "UPDATE players SET player_key = ?1, platform = ?2 WHERE id = ?3",
-                params![&new_key, &norm_platform, id],
-            )?;
-        }
-    }
-    tx.commit()?;
-
-    Ok(())
-}
-
-fn cleanup_local_history_rows(conn: &mut Connection) -> Result<(), HistoryError> {
-    let tx = conn.transaction()?;
-    tx.execute("DELETE FROM match_players WHERE role = 'local'", [])?;
-    tx.execute(
-        "DELETE FROM players
-         WHERE NOT EXISTS (
-            SELECT 1 FROM match_players mp WHERE mp.player_id = players.id
-         )",
-        [],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
 fn player_role(player: &PlayerInfo, local_team: u8, mode: SessionMode) -> &'static str {
     if player.is_local {
         "local"
@@ -1006,6 +829,28 @@ fn set_status(state: &Arc<AppState>, message: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn older_lobby_results_cannot_replace_newer_or_disabled_views() {
+        let state = AppState::new();
+        let revision = state.history.revision.load(Ordering::SeqCst);
+        state.update_config(|config| config.history_enabled = true);
+        let rows = |key: &str| {
+            Ok(HashMap::from([(
+                key.to_owned(),
+                PlayerHistorySummary::default(),
+            )]))
+        };
+        invalidate_lobby_history(&state);
+        let old = *state.history.lobby_generation.lock().unwrap();
+        invalidate_lobby_history(&state);
+        publish_lobby_history(&state, old + 1, revision, rows("new"));
+        publish_lobby_history(&state, old, revision, rows("old"));
+        assert!(state.history.player_summaries.load().contains_key("new"));
+        state.update_config(|config| config.history_enabled = false);
+        publish_lobby_history(&state, old + 1, revision, rows("old"));
+        assert!(state.history.player_summaries.load().is_empty());
+    }
+
     #[tokio::test]
     async fn clear_returns_without_waiting_for_database_and_rejects_stale_views() {
         let state = AppState::new();
@@ -1052,35 +897,12 @@ mod tests {
     }
     use crate::session::{MatchResult, SessionMode, SessionState};
     use crate::state::PlayerInfo;
-    use rusqlite::OptionalExtension;
 
     fn query_summary(
         conn: &Connection,
         player_key: &str,
     ) -> Result<Option<PlayerHistorySummary>, HistoryError> {
-        let res = conn.query_row(
-            "SELECT
-                p.player_key,
-                p.latest_name,
-                p.platform,
-                COALESCE(SUM(CASE WHEN mp.role = 'teammate' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN mp.role = 'opponent' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN mp.role = 'teammate' AND m.result = 'win' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN mp.role = 'teammate' AND m.result = 'loss' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN mp.role = 'opponent' AND m.result = 'win' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN mp.role = 'opponent' AND m.result = 'loss' THEN 1 ELSE 0 END), 0),
-                p.last_seen_unix_ms
-             FROM players p
-             JOIN match_players mp ON mp.player_id = p.id
-                AND mp.role IN ('teammate', 'opponent')
-             LEFT JOIN matches m ON m.id = mp.match_id
-             WHERE p.player_key = ?1
-             GROUP BY p.id",
-            params![player_key],
-            player_history_summary_from_row,
-        )
-        .optional()?;
-        Ok(res)
+        Ok(load_summaries_on_conn(conn, &[player_key.to_owned()], false)?.remove(player_key))
     }
 
     #[test]
@@ -1273,6 +1095,16 @@ mod tests {
                 .note
                 .is_empty()
         );
+        state.system.config.store(Arc::new(crate::state::Config {
+            history_enabled: true,
+            lobby_notes_enabled: true,
+            lobby_history_indicators_enabled: false,
+            ..Default::default()
+        }));
+        assert_eq!(
+            load_summaries(&state, &[key.into()]).unwrap()[key].note,
+            text.replace('\n', " ")
+        );
         state.history.conn.lock().unwrap().take();
         roster[0].name = "New name".into();
         session.active_match_id = "note-test-2".into();
@@ -1288,6 +1120,11 @@ mod tests {
         assert_eq!(find().note, "updated");
         save_note(&state, first.history_id, key, "updated", "  ").unwrap();
         assert!(find().note.is_empty());
+        assert!(
+            load_summaries(&state, &[key.into()]).unwrap()[key]
+                .note
+                .is_empty()
+        );
         save_note(&state, first.history_id, key, "", "another note").unwrap();
         clear_history(&state).unwrap();
         let count: i64 = with_connection(&state, |conn| {

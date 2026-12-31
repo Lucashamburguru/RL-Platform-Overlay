@@ -411,24 +411,8 @@ fn run_folder_fix(state: Arc<AppState>) {
                     continue;
                 }
 
-                // Write fixed replay atomically
-                let tmp_path = path.with_extension("replay.tmp");
-                if let Err(e) = fs::write(&tmp_path, &fixed_bytes) {
-                    append_log(
-                        &state,
-                        format!("❌ {filename}: Could not write temp file ({e})"),
-                    );
-                    let _ = fs::remove_file(&tmp_path);
-                    continue;
-                }
-                if let Err(e) = fs::rename(&tmp_path, &path) {
-                    append_log(
-                        &state,
-                        format!(
-                            "❌ {filename}: Could not rename temp file to replace original ({e})"
-                        ),
-                    );
-                    let _ = fs::remove_file(&tmp_path);
+                if let Err(error) = install_replay(&path, &fixed_bytes, Some(&data), false) {
+                    append_log(&state, format!("❌ {filename}: {error}"));
                     continue;
                 }
 
@@ -480,24 +464,38 @@ pub fn start_restore_backups_task(state: Arc<AppState>) {
 /// Only replace the exact output our fixer would produce from this backup.
 fn restore_replay(path: &Path, backup: &[u8]) -> Result<(), String> {
     let fixed = fix_single_replay(backup)?;
+    install_replay(
+        path,
+        backup,
+        fixed.as_ref().map(|(bytes, _)| bytes.as_slice()),
+        true,
+    )
+}
+
+fn install_replay(
+    path: &Path,
+    replacement: &[u8],
+    expected: Option<&[u8]>,
+    allow_missing: bool,
+) -> Result<(), String> {
     let mut staged = tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing replay folder")?)
         .map_err(|e| format!("Cannot stage replay: {e}"))?;
     staged
-        .write_all(backup)
+        .write_all(replacement)
         .and_then(|_| staged.as_file().sync_all())
         .map_err(|e| format!("Cannot write staged replay: {e}"))?;
 
     match fs::read(path) {
-        Ok(current) if current == backup => return Ok(()),
-        Ok(current) if fixed.as_ref().is_some_and(|(bytes, _)| *bytes == current) => {
-            staged.persist(path)
+        Ok(current) if current == replacement => return Ok(()),
+        Ok(current) if Some(current.as_slice()) == expected => staged.persist(path),
+        Ok(_) => return Err("Replay changed. Refusing to replace it.".into()),
+        Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => {
+            staged.persist_noclobber(path)
         }
-        Ok(_) => return Err("Replay changed since repair. Move it aside before restoring.".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => staged.persist_noclobber(path),
         Err(e) => return Err(format!("Cannot check existing replay: {e}")),
     }
     .map(|_| ())
-    .map_err(|e| format!("Cannot install restored replay: {e}"))
+    .map_err(|e| format!("Cannot install replay: {e}"))
 }
 
 fn run_restore_backups(state: Arc<AppState>) {
@@ -847,6 +845,24 @@ mod tests {
         restore_replay(&path, &backup).unwrap();
         assert_eq!(fs::read(&path).unwrap(), backup);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn repair_preserves_changed_or_deleted_replay_and_unrelated_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("match.replay");
+        let tmp = path.with_extension("replay.tmp");
+        fs::write(&tmp, b"other").unwrap();
+        let repair = || install_replay(&path, b"fixed", Some(b"original"), false);
+        assert!(repair().is_err());
+        assert!(!path.exists());
+        fs::write(&path, b"new").unwrap();
+        assert!(repair().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::write(&path, b"original").unwrap();
+        repair().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"fixed");
+        assert_eq!(fs::read(tmp).unwrap(), b"other");
     }
 
     #[test]

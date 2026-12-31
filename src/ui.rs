@@ -10,6 +10,7 @@ mod layout;
 mod lobby_overlay;
 mod mmr_panel;
 mod monitor;
+mod playlist;
 #[cfg(test)]
 mod review_renderer;
 mod session_hud;

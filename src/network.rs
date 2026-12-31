@@ -23,6 +23,7 @@ fn clear_lobby_state(state: &AppState) {
         .player_roster_epoch
         .fetch_add(1, Ordering::SeqCst);
     state.game.players.store(Arc::new(HashMap::new()));
+    crate::history::invalidate_lobby_history(state);
     if let Ok(mut debounce) = state.game.touch_counter_debounce.lock() {
         debounce.clear();
     }

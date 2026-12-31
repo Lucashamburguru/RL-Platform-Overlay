@@ -7,6 +7,7 @@ use tokio::io::AsyncWriteExt;
 
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
+
 use std::time::{Duration, Instant};
 
 const API: &str = "https://ballchasing.com/api/replays";
@@ -33,7 +34,7 @@ async fn fetch(
     key: &str,
     id: &str,
     mut progress: impl FnMut(usize, Option<u64>),
-) -> Result<Vec<u8>, Failure> {
+) -> Result<(Vec<u8>, String), Failure> {
     // The shared client's 15 s budget includes the entire response body.
     let response = client
         .get(format!("{base}/{id}/file"))
@@ -86,10 +87,9 @@ async fn fetch(
         }
     }
     progress(data.len(), total);
-    crate::replay_metadata::validate_replay_bytes_strict(&data).map_err(|_| {
+    super::validate_and_hash(data).await.map_err(|_| {
         Failure::File("Received an invalid or incomplete replay. No file replaced.".into())
-    })?;
-    Ok(data)
+    })
 }
 
 #[derive(Clone, Default)]
@@ -239,7 +239,7 @@ async fn run_batch(
 ) {
     let folder = Path::new(config.replays_folder.trim());
     let key = config.ballchasing_api_key.trim();
-    if key.is_empty() || !folder.is_dir() {
+    if key.is_empty() || !tokio::fs::metadata(folder).await.is_ok_and(|m| m.is_dir()) {
         progress.message =
             "Choose a valid folder and enter a Ballchasing API key in Uploader.".into();
         progress.remaining = ids.to_vec();
@@ -269,11 +269,18 @@ async fn run_batch(
             progress.remaining.extend_from_slice(&ids[index..]);
             return;
         }
-        let existing = path.is_file();
-        if existing && crate::replay_metadata::validate_replay_file_strict(&path).is_ok() {
-            progress.skipped += 1;
-            continue;
-        }
+        let existing = match inspect_local_replay(&path).await {
+            Ok(LocalReplay::Valid) => {
+                progress.skipped += 1;
+                continue;
+            }
+            Ok(other) => other,
+            Err(reason) => {
+                progress.message = reason;
+                progress.remaining.extend_from_slice(&ids[index..]);
+                return;
+            }
+        };
         let label = format!("Downloading {} of {}", index + 1, ids.len());
         progress.message = label.clone();
         progress.publish(state);
@@ -312,15 +319,14 @@ async fn run_batch(
         )
         .await;
         let result = match result {
-            Ok(data) => {
+            Ok((data, hash)) => {
                 if let Some(reason) = settings_changed(state, config) {
                     Err(Failure::Stop(reason))
                 } else {
                     // Prevent a newly downloaded replay from getting sent back
                     // by the recent-file uploader on the next match or restart.
-                    let hash = format!("{:x}", Sha256::digest(&data));
                     let lock = super::content_lock(state, &hash);
-                    let _claim = lock.lock().await;
+                    let claim = lock.lock_owned().await;
                     if let Some(reason) = settings_changed(state, config) {
                         Err(Failure::Stop(reason))
                     } else if let Err(reason) =
@@ -331,17 +337,16 @@ async fn run_batch(
                         let modified = super::replay_file_details(&folder.join(&name))
                             .await
                             .map(|d| d.1);
-                        if super::record_verified_replay(
+                        if super::store_verified_replay(
                             state,
-                            crate::replay_ledger::UploadedReplay {
-                                filename: &name,
-                                content_hash: Some(&hash),
-                                remote_replay_id: Some(id),
-                                file_size: Some(data.len() as u64),
-                                modified_unix_ms: modified,
-                                status: "remote",
-                            },
+                            claim,
+                            &name,
+                            hash,
+                            Some(id),
+                            data.len() as u64,
+                            modified,
                         )
+                        .await
                         .is_err()
                         {
                             progress.last_error="Downloaded file saved, but its upload record could not be updated.".into();
@@ -417,15 +422,45 @@ fn reserve_request(state: &AppState) -> Duration {
     Duration::ZERO
 }
 
+#[derive(Debug, PartialEq)]
+enum LocalReplay {
+    Missing,
+    Valid,
+    Invalid([u8; 32]),
+}
+
+// Only a readable, unchanged, malformed recording is eligible for quarantine.
+// A read failure or a failed worker must leave the existing file alone.
+async fn inspect_local_replay(path: &Path) -> Result<LocalReplay, String> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LocalReplay::Missing);
+            }
+            Ok(metadata) if metadata.is_file() => {}
+            _ => return Err("Cannot inspect local replay. Check the destination folder.".into()),
+        }
+        let data = crate::replay_metadata::read_replay_for_validation(&path)?;
+        if crate::replay_metadata::validate_replay_bytes_strict(&data).is_ok() {
+            Ok(LocalReplay::Valid)
+        } else {
+            Ok(LocalReplay::Invalid(Sha256::digest(data).into()))
+        }
+    })
+    .await
+    .map_err(|_| "Local replay validation failed.".to_string())?
+}
+
 async fn save_replay(
     folder: &Path,
     name: &str,
     path: &Path,
-    existing: bool,
+    existing: LocalReplay,
     data: &[u8],
 ) -> Result<(), String> {
-    if existing {
-        if crate::replay_metadata::validate_replay_file_strict(path).is_ok() {
+    if matches!(existing, LocalReplay::Invalid(_)) {
+        if inspect_local_replay(path).await? != existing {
             return Err("Local replay changed while downloading. Refresh the library.".into());
         }
         quarantine_invalid_replay(path)
@@ -469,16 +504,24 @@ async fn write_downloaded_replay(
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
     let target = replays_dir.join(target_filename);
-    let temp = tempfile::NamedTempFile::new_in(replays_dir).map_err(|e| e.to_string())?;
+    let folder = replays_dir.to_owned();
+    let temp = tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(folder))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     let (file, path) = temp.into_parts();
     let mut file = tokio::fs::File::from_std(file);
     file.write_all(bytes).await.map_err(|e| e.to_string())?;
     file.flush().await.map_err(|e| e.to_string())?;
     file.sync_all().await.map_err(|e| e.to_string())?;
     drop(file);
-    path.persist_noclobber(&target)
-        .map_err(|e| e.error.to_string())?;
-    Ok(target)
+    tokio::task::spawn_blocking(move || {
+        path.persist_noclobber(&target)
+            .map_err(|e| e.error.to_string())?;
+        Ok(target)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -644,6 +687,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_or_unreadable_destination_is_never_quarantined() {
+        let root = tempfile::tempdir().unwrap();
+        let name = "test.replay";
+        let path = root.path().join(name);
+        assert_eq!(
+            inspect_local_replay(&path).await.unwrap(),
+            LocalReplay::Missing
+        );
+        fs::create_dir(&path).unwrap();
+        assert!(inspect_local_replay(&path).await.is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"incomplete").unwrap();
+        let existing = inspect_local_replay(&path).await.unwrap();
+        fs::write(&path, b"still recording").unwrap();
+        assert!(
+            save_replay(root.path(), name, &path, existing, b"remote")
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), b"still recording");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
     async fn invalid_existing_download_is_quarantined_before_atomic_replace() {
         let temp_dir = tempfile::tempdir().unwrap();
         let root = temp_dir.path();
@@ -701,7 +768,7 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let start = Instant::now();
-        let data = fetch(client, API, key, &id, |_, _| {}).await.unwrap();
+        let (data, _) = fetch(client, API, key, &id, |_, _| {}).await.unwrap();
         let path = write_downloaded_replay(dir.path(), "test.replay", &data)
             .await
             .unwrap();

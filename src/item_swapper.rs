@@ -1,3 +1,4 @@
+mod transaction;
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -7,6 +8,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use transaction::install_transaction;
+use transaction::{FileChange, atomic_write, commit_changes};
 
 // Cover the entire read/modify/write transaction, including game files and backups.
 static SWAP_FILE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -800,60 +804,6 @@ fn restore_at(cooked: &Path, conf: &Path, target_id: &str) -> Result<String, Str
     }
 }
 
-struct FileChange {
-    path: PathBuf,
-    before: Vec<u8>,
-    after: Vec<u8>,
-}
-
-fn commit_changes(conf: &Path, manifest: &Manifest, changes: &[FileChange]) -> Result<(), String> {
-    // Preflight the entire set before the first write, including changes made
-    // outside this process while the replacements were being generated.
-    for change in changes {
-        if hash_file(&change.path)? != hash_bytes(&change.before) {
-            return Err(format!(
-                "{} changed while preparing the swap. Nothing was applied.",
-                change.path.display()
-            ));
-        }
-    }
-    for (i, change) in changes.iter().enumerate() {
-        if change.before == change.after {
-            continue;
-        }
-        if let Err(error) = install_transaction(&change.path, &change.after, &change.before) {
-            return Err(rollback_changes(&changes[..=i], error));
-        }
-    }
-    if let Err(error) = save_manifest(conf, manifest) {
-        return Err(rollback_changes(
-            changes,
-            format!("Could not save swap record: {error}"),
-        ));
-    }
-    Ok(())
-}
-
-fn rollback_changes(changes: &[FileChange], error: String) -> String {
-    let mut failures = Vec::new();
-    for change in changes.iter().rev() {
-        if change.before == change.after {
-            continue;
-        }
-        if let Err(e) = atomic_write(&change.path, &change.before) {
-            failures.push(e);
-        }
-    }
-    if failures.is_empty() {
-        format!("{error}. The previous files were restored.")
-    } else {
-        format!(
-            "{error}. Could not fully roll back: {}. Backups were retained.",
-            failures.join("; ")
-        )
-    }
-}
-
 fn verified_backup(path: &str, expected: &str) -> Result<Vec<u8>, String> {
     let bytes = fs::read(path).map_err(|e| format!("Could not read backup: {e}"))?;
     if hash_bytes(&bytes) != expected {
@@ -1138,33 +1088,6 @@ fn legacy_alpha_audio_backup(conf: &Path) -> Option<(Vec<u8>, String)> {
     let expected = file.get("original_sha256")?.as_str()?.to_owned();
     let bytes = fs::read(path).ok()?;
     (hash_bytes(&bytes) == expected).then_some((bytes, expected))
-}
-
-fn install_transaction(target: &Path, bytes: &[u8], rollback: &[u8]) -> Result<(), String> {
-    let staged = target.with_extension("upk.swap-staged");
-    let previous = target.with_extension("upk.swap-previous");
-    atomic_write(&staged, bytes)?;
-    if previous.exists() {
-        fs::remove_file(&previous)
-            .map_err(|e| format!("Could not clear previous transaction file: {e}"))?;
-    }
-    fs::rename(target, &previous)
-        .map_err(|e| format!("Could not stage the current target: {e}"))?;
-    if let Err(error) = fs::rename(&staged, target) {
-        let _ = fs::remove_file(&staged);
-        let _ = fs::rename(&previous, target);
-        return Err(format!("Could not replace target package: {error}"));
-    }
-    if hash_file(target)? != hash_bytes(bytes) {
-        let _ = fs::remove_file(target);
-        if fs::rename(&previous, target).is_err() {
-            atomic_write(target, rollback)?;
-        }
-        return Err("Installed package hash mismatch".into());
-    }
-    fs::remove_file(&previous)
-        .map_err(|e| format!("Swap succeeded but transaction cleanup failed: {e}"))?;
-    Ok(())
 }
 
 fn pristine_path(cooked: &Path, manifest: &Manifest, package: &str) -> Result<PathBuf, String> {
@@ -1505,15 +1428,6 @@ fn save_manifest(conf: &Path, manifest: &Manifest) -> Result<(), String> {
         &manifest_path(conf),
         &serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?,
     )
-}
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
-    }
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, bytes).map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
-    fs::rename(&temp, path).map_err(|e| format!("Could not replace {}: {e}", path.display()))
 }
 fn hash_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))

@@ -125,7 +125,7 @@ pub(crate) fn render_boost_settings_tab(
             None
         } else {
             let path = std::path::Path::new(&config_edit.rocket_league_path);
-            Some(path.exists() && path.join("TAGame").join("CookedPCConsole").exists())
+            super::path_check::directory(ui.ctx(), "boost", path.join("TAGame").join("CookedPCConsole"))
         };
 
         match path_valid {
@@ -142,6 +142,9 @@ pub(crate) fn render_boost_settings_tab(
                     StatusTone::Error,
                     "❌ Invalid folder (TAGame/CookedPCConsole not found).",
                 );
+            }
+            None if !config_edit.rocket_league_path.trim().is_empty() => {
+                ui.label("Checking Rocket League folder…");
             }
             None => {
                 status_text(

@@ -1,12 +1,23 @@
+mod player_details;
+mod scoreboard;
+mod viewport;
 use crate::history::{PlayerHistorySummary, player_key};
-use crate::mmr::TrackerSnapshot;
+use crate::mmr::MmrSnapshot;
 use crate::session::SessionMode;
 use crate::state::{AppState, Config, DashboardPlayerLayout, LocalPlayerIdentity, PlayerInfo};
 use eframe::egui;
+use player_details::{
+    player_details_id, player_details_open, render_local_mmr_list, render_player_details,
+    render_rank,
+};
+use scoreboard::render_scoreboard_hud;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+pub(crate) use viewport::render_dashboard_viewport;
+#[cfg(test)]
+use {player_details::rank_rating_label, scoreboard::compact_scoreboard_team_name};
 
 use super::common::contains_ignore_ascii_case;
 use super::lobby_overlay::preview_lobby_players;
@@ -78,100 +89,8 @@ struct DashboardPlayerRow {
     matches_played: Option<i32>,
     rank_note: Option<String>,
     history_summary: Option<PlayerHistorySummary>,
-    rank_snapshot: Option<TrackerSnapshot>,
+    rank_snapshot: Option<MmrSnapshot>,
     active_playlist: Option<i32>,
-}
-
-pub(crate) fn render_dashboard_viewport(
-    ctx: &egui::Context,
-    state: Arc<AppState>,
-    config: Arc<Config>,
-    viewport_state: &mut DashboardViewportState,
-    replay: Option<ReplayFeed>,
-) {
-    let placement = monitor::dashboard_placement(
-        ctx,
-        config.dashboard_monitor_index,
-        config.dashboard_enabled && config.dashboard_fullscreen,
-    );
-    let pending_fullscreen_restore = viewport_state.pending_fullscreen_restore == Some(placement);
-    if viewport_state.pending_fullscreen_restore.is_some() && !pending_fullscreen_restore {
-        viewport_state.pending_fullscreen_restore = None;
-    }
-
-    let reset_fullscreen_for_monitor_change = cfg!(target_os = "windows")
-        && placement.fullscreen
-        && viewport_state.pending_fullscreen_restore.is_none()
-        && viewport_state
-            .placement
-            .is_some_and(|previous| previous.fullscreen && previous != placement);
-
-    let builder_fullscreen = placement.fullscreen && !reset_fullscreen_for_monitor_change;
-    let viewport = egui::ViewportBuilder::default()
-        .with_title("RL Second Screen Dashboard")
-        .with_decorations(true)
-        .with_resizable(true)
-        .with_transparent(false)
-        .with_mouse_passthrough(false)
-        .with_fullscreen(builder_fullscreen)
-        .with_position(placement.position)
-        .with_inner_size(placement.size)
-        .with_min_inner_size([960.0, 540.0]);
-
-    if reset_fullscreen_for_monitor_change {
-        viewport_state.pending_fullscreen_restore = Some(placement);
-    } else if pending_fullscreen_restore {
-        viewport_state.pending_fullscreen_restore = None;
-    }
-    viewport_state.placement = Some(placement);
-
-    ctx.show_viewport_deferred(
-        crate::ui_repaint::dashboard_viewport_id(),
-        viewport,
-        move |root_ui, _class| {
-            let ctx = &root_ui.ctx().clone();
-            let config = state.system.config.load();
-            if ctx.input(|input| input.viewport().close_requested()) {
-                if replay.is_some() {
-                    super::settings::replay_viewer::stop_dashboard(ctx);
-                }
-                if config.dashboard_enabled {
-                    state.update_config(|config| config.dashboard_enabled = false);
-                }
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                return;
-            }
-
-            if reset_fullscreen_for_monitor_change {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(placement.position));
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(placement.size.into()));
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-                ctx.request_repaint();
-            } else if pending_fullscreen_restore {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(placement.position));
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(placement.size.into()));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-                ctx.request_repaint();
-            }
-
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(10, 12, 16))
-                        .inner_margin(egui::Margin::same(18)),
-                )
-                .show(root_ui, |ui| {
-                    if let Some(feed) = &replay {
-                        render_replay_dashboard(ui, feed, &config);
-                    } else {
-                        render_dashboard(ui, &state, config.as_ref());
-                    }
-                });
-            ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        },
-    );
 }
 
 pub(super) fn damage_total(values: impl Iterator<Item = Option<u32>>) -> Option<u32> {
@@ -493,290 +412,6 @@ pub(crate) fn render_dashboard(ui: &mut egui::Ui, state: &Arc<AppState>, config:
                     },
                 );
             },
-        );
-    });
-}
-
-fn player_details_id() -> egui::Id {
-    egui::Id::new("dashboard_player_details")
-}
-
-fn player_details_open(ctx: &egui::Context, row: &DashboardPlayerRow) -> bool {
-    ctx.data(|d| d.get_temp::<String>(player_details_id()))
-        .is_some_and(|key| key == row.key)
-}
-
-fn render_player_details(ui: &mut egui::Ui, row: &DashboardPlayerRow) {
-    if !player_details_open(ui.ctx(), row) {
-        return;
-    }
-    ui.push_id((&row.key, "details"), |ui| {
-        egui::Frame::default()
-            .fill(egui::Color32::from_rgb(20, 26, 34))
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                team_color(row.team).gamma_multiply(0.4),
-            ))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::same(14))
-            .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 28.0).max(180.0));
-                ui.weak("Player details");
-                ui.heading(&row.name);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(crate::stats_api_parser::format_platform(&row.platform));
-                    ui.separator();
-                    ui.colored_label(
-                        team_color(row.team),
-                        match row.team {
-                            0 => "Blue",
-                            1 => "Orange",
-                            _ => "Unknown team",
-                        },
-                    );
-                    if row.is_local {
-                        ui.strong("YOU");
-                    }
-                });
-                ui.add_space(6.0);
-                render_player_ranks(ui, row);
-                ui.add_space(10.0);
-                if let Some(history) = &row.history_summary {
-                    ui.strong(format!("{} encounters", history.total_games()));
-                    for (label, games, wins, losses) in [
-                        (
-                            "Together",
-                            history.games_with,
-                            history.wins_with,
-                            history.losses_with,
-                        ),
-                        (
-                            "Against",
-                            history.games_against,
-                            history.wins_against,
-                            history.losses_against,
-                        ),
-                    ] {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("{label}: {games} games"));
-                            let total = u64::from(wins) + u64::from(losses);
-                            if let Some(percent) =
-                                (u64::from(wins) * 100 + total / 2).checked_div(total)
-                            {
-                                let color = if wins > losses {
-                                    super::common::overlay_success_color()
-                                } else if wins < losses {
-                                    super::common::overlay_danger_color()
-                                } else {
-                                    super::common::overlay_text_color()
-                                };
-                                ui.colored_label(
-                                    color,
-                                    format!("{percent}% · {wins} wins / {losses} losses"),
-                                );
-                            } else {
-                                ui.weak("No results recorded");
-                            }
-                        });
-                    }
-                    let last_seen = jiff::Timestamp::from_millisecond(history.last_seen_unix_ms)
-                        .map(|date| {
-                            date.to_zoned(jiff::tz::TimeZone::system())
-                                .strftime("%Y-%m-%d %H:%M")
-                                .to_string()
-                        })
-                        .unwrap_or_else(|_| "—".into());
-                    ui.weak(format!("Last seen {last_seen}"));
-                } else if !row.is_local {
-                    ui.weak("No encounter history recorded.");
-                }
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(url) = &row.tracker_url {
-                        ui.hyperlink_to("Open Tracker profile ↗", url);
-                    } else {
-                        ui.weak("Tracker profile unavailable for this account.");
-                    }
-                    if ui.button("Copy name").clicked() {
-                        ui.ctx().copy_text(row.name.clone());
-                    }
-                });
-                if !row.primary_id.is_empty() {
-                    ui.collapsing("Account", |ui| {
-                        ui.label(&row.primary_id);
-                    });
-                }
-            });
-    });
-}
-
-fn render_player_ranks(ui: &mut egui::Ui, row: &DashboardPlayerRow) {
-    ui.strong("Ranks by mode");
-    if row.rank_lookup_failed {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            super::lobby_overlay::RANK_LOOKUP_FAILED,
-        );
-    }
-    let Some(snapshot) = &row.rank_snapshot else {
-        if !row.rank_lookup_failed {
-            ui.weak("Rank data is not available yet.");
-        }
-        return;
-    };
-    if let Some(season) = snapshot.current_season {
-        ui.weak(format!("Season {season}"));
-    }
-    let mut playlists: Vec<_> = snapshot.playlists.iter().collect();
-    playlists.sort_by_key(|(id, playlist)| (playlist_sort_priority(**id, &playlist.name), **id));
-    if playlists.is_empty() {
-        ui.weak("No playlist ranks available.");
-    } else {
-        egui::Grid::new("player_playlist_ranks")
-            .num_columns(4)
-            .spacing([24.0, 7.0])
-            .striped(true)
-            .show(ui, |ui| {
-                for heading in ["Mode", "Rank", "MMR", "Matches"] {
-                    ui.weak(heading);
-                }
-                ui.end_row();
-                for (id, playlist) in playlists {
-                    let active = row.active_playlist == Some(*id);
-                    let color = if active {
-                        egui::Color32::from_rgb(110, 195, 245)
-                    } else {
-                        super::common::overlay_text_color()
-                    };
-                    let mode = compact_playlist_name(&playlist.name);
-                    for text in [
-                        if active {
-                            format!("{mode} · Current")
-                        } else {
-                            mode
-                        },
-                        clean_rank_label(&playlist.tier_name),
-                        playlist.rating.to_string(),
-                        playlist
-                            .matches
-                            .map_or_else(|| "—".into(), |n| n.to_string()),
-                    ] {
-                        ui.label(egui::RichText::new(text).color(color));
-                    }
-                    ui.end_row();
-                }
-            });
-    }
-    if let Some(peak) = &snapshot.peak_rating {
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(egui::Color32::from_rgb(235, 195, 110), "Recorded peak");
-            ui.strong(format!(
-                "{} · {} MMR",
-                clean_rank_label(&peak.tier_name),
-                peak.rating
-            ));
-            ui.label(compact_playlist_name(&peak.playlist_name));
-            if let Some(season) = &peak.season {
-                ui.weak(season);
-            }
-        });
-    }
-}
-
-const SCOREBOARD_TEAM_NAME_MAX_CHARS: usize = 16;
-
-fn compact_scoreboard_team_name(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.chars().count() <= SCOREBOARD_TEAM_NAME_MAX_CHARS {
-        return std::borrow::Cow::Borrowed(name);
-    }
-
-    let mut compact = String::new();
-    compact.extend(name.chars().take(SCOREBOARD_TEAM_NAME_MAX_CHARS - 1));
-    compact.push('…');
-    std::borrow::Cow::Owned(compact)
-}
-
-fn render_scoreboard_team_badge(
-    ui: &mut egui::Ui,
-    name: &str,
-    fill: egui::Color32,
-) -> egui::Response {
-    let compact_name = compact_scoreboard_team_name(name);
-    egui::Frame::default()
-        .fill(fill)
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(16, 9))
-        .show(ui, |ui| {
-            ui.add(egui::Label::new(
-                egui::RichText::new(compact_name.as_ref())
-                    .strong()
-                    .size(15.0)
-                    .color(egui::Color32::WHITE),
-            ))
-            .on_hover_text(name);
-        })
-        .response
-}
-
-fn render_scoreboard_hud(ui: &mut egui::Ui, session: &crate::session::SessionState) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-
-        let _ = render_scoreboard_team_badge(
-            ui,
-            session.team_name(0),
-            egui::Color32::from_rgb(0, 110, 220),
-        );
-
-        // Blue Score Badge
-        let blue_score_frame = egui::Frame::default()
-            .fill(egui::Color32::from_rgb(18, 36, 68))
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                egui::Color32::from_rgb(0, 110, 220),
-            ))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(18, 8));
-        blue_score_frame.show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(session.blue_score.to_string())
-                    .strong()
-                    .size(20.0)
-                    .color(egui::Color32::from_rgb(230, 240, 255)),
-            );
-        });
-
-        // VS divider
-        ui.label(
-            egui::RichText::new("VS")
-                .strong()
-                .size(15.0)
-                .color(egui::Color32::from_gray(160)),
-        );
-
-        // Orange Score Badge
-        let orange_score_frame = egui::Frame::default()
-            .fill(egui::Color32::from_rgb(68, 36, 18))
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                egui::Color32::from_rgb(220, 100, 10),
-            ))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(18, 8));
-        orange_score_frame.show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(session.orange_score.to_string())
-                    .strong()
-                    .size(20.0)
-                    .color(egui::Color32::from_rgb(255, 240, 230)),
-            );
-        });
-
-        let _ = render_scoreboard_team_badge(
-            ui,
-            session.team_name(1),
-            egui::Color32::from_rgb(220, 100, 10),
         );
     });
 }
@@ -1838,77 +1473,6 @@ fn render_boost(ui: &mut egui::Ui, boost: Option<u8>) {
     });
 }
 
-fn render_rank(ui: &mut egui::Ui, row: &DashboardPlayerRow) {
-    if row.is_bot {
-        ui.label(
-            egui::RichText::new("Bot player")
-                .size(13.0)
-                .color(egui::Color32::from_gray(145)),
-        );
-        return;
-    }
-    if row.rank_lookup_failed {
-        ui.colored_label(ui.visuals().warn_fg_color, row.rank_label.as_str());
-        return;
-    }
-
-    let rating = rank_rating_label(&row.rank_label, row.mmr);
-    ui.horizontal(|ui| {
-        if row.crowned {
-            super::lobby_overlay::render_crown(ui, 16.0);
-        }
-        if let Some(icon) = super::lobby_overlay::rank_icon(&row.rank_label) {
-            ui.add(
-                egui::Image::new(icon)
-                    .max_width(30.0)
-                    .max_height(30.0)
-                    .maintain_aspect_ratio(true),
-            );
-        }
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                ui.label(
-                    egui::RichText::new(row.rank_label.as_str())
-                        .size(14.0)
-                        .strong()
-                        .color(egui::Color32::from_rgb(224, 227, 234)),
-                );
-                ui.label(
-                    egui::RichText::new(rating.as_str())
-                        .size(14.0)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                );
-            });
-            if let Some(note) = &row.rank_note {
-                ui.label(
-                    egui::RichText::new(note)
-                        .size(11.0)
-                        .color(egui::Color32::from_gray(140)),
-                );
-            } else if let Some(matches) = row.matches_played {
-                ui.label(
-                    egui::RichText::new(format!("{matches} matches"))
-                        .size(11.0)
-                        .color(egui::Color32::from_gray(140)),
-                );
-            }
-        });
-    });
-}
-
-fn rank_rating_label(rank: &str, mmr: Option<i32>) -> String {
-    let Some(mmr) = mmr else {
-        return "-".to_string();
-    };
-    if rank.trim().eq_ignore_ascii_case("unranked") {
-        format!("MMR {mmr}")
-    } else {
-        format!("({mmr})")
-    }
-}
-
 fn render_empty_state(ui: &mut egui::Ui, state: &Arc<AppState>, config: &Config) {
     let preview = preview_lobby_players(state);
     let history = state.history.player_summaries.load();
@@ -2280,50 +1844,6 @@ fn render_status_panel(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce
     });
 }
 
-fn render_local_mmr_list(ui: &mut egui::Ui, snapshot: &TrackerSnapshot) {
-    let mut playlists: Vec<_> = snapshot.playlists.iter().collect();
-    playlists.sort_by_key(|(playlist_id, playlist)| {
-        (
-            playlist_sort_priority(**playlist_id, playlist.name.as_str()),
-            **playlist_id,
-        )
-    });
-
-    egui::Grid::new("dashboard_local_mmr")
-        .num_columns(3)
-        .spacing(egui::vec2(10.0, 6.0))
-        .striped(true)
-        .show(ui, |ui| {
-            for (_playlist_id, playlist) in playlists.into_iter().take(7) {
-                // Column 1: Rank Icon
-                if let Some(icon) = super::lobby_overlay::rank_icon(&playlist.tier_name) {
-                    ui.add(
-                        egui::Image::new(icon)
-                            .max_width(20.0)
-                            .max_height(20.0)
-                            .maintain_aspect_ratio(true),
-                    );
-                } else {
-                    ui.label("");
-                }
-
-                // Column 2: Playlist Name
-                ui.label(
-                    egui::RichText::new(compact_playlist_name(&playlist.name))
-                        .strong()
-                        .color(egui::Color32::from_rgb(200, 205, 215)),
-                );
-
-                // Column 3: Tier Name & MMR
-                ui.label(
-                    egui::RichText::new(format!("{} ({})", playlist.tier_name, playlist.rating))
-                        .color(egui::Color32::from_rgb(160, 165, 175)),
-                );
-                ui.end_row();
-            }
-        });
-}
-
 struct DashboardRowsContext<'a> {
     config: &'a Config,
     mode: SessionMode,
@@ -2331,7 +1851,7 @@ struct DashboardRowsContext<'a> {
     is_replay: bool,
     local_identity: Option<&'a LocalPlayerIdentity>,
     local_player_name: Option<&'a str>,
-    local_mmr: Option<&'a TrackerSnapshot>,
+    local_mmr: Option<&'a MmrSnapshot>,
     local_rank_lookup_failed: bool,
     failed_rank_lookups: Option<&'a HashMap<String, std::time::Instant>>,
     history_summaries: &'a HashMap<String, PlayerHistorySummary>,
@@ -2492,45 +2012,10 @@ fn team_sort_key(team: u8) -> u8 {
     }
 }
 
-fn playlist_sort_priority(playlist_id: i32, playlist_name: &str) -> i32 {
-    if playlist_id == 10
-        || contains_ignore_ascii_case(playlist_name, "duel")
-        || contains_ignore_ascii_case(playlist_name, "1v1")
-    {
-        0
-    } else if playlist_id == 11
-        || contains_ignore_ascii_case(playlist_name, "doubles")
-        || contains_ignore_ascii_case(playlist_name, "2v2")
-    {
-        1
-    } else if playlist_id == 13
-        || contains_ignore_ascii_case(playlist_name, "standard")
-        || contains_ignore_ascii_case(playlist_name, "3v3")
-    {
-        2
-    } else if playlist_id == 27 || contains_ignore_ascii_case(playlist_name, "hoops") {
-        3
-    } else {
-        10
-    }
-}
+use super::playlist::{Highlight, compact_playlist_name, priority};
 
-fn compact_playlist_name(playlist_name: &str) -> String {
-    if contains_ignore_ascii_case(playlist_name, "duel")
-        || contains_ignore_ascii_case(playlist_name, "1v1")
-    {
-        "1v1".to_string()
-    } else if contains_ignore_ascii_case(playlist_name, "doubles")
-        || contains_ignore_ascii_case(playlist_name, "2v2")
-    {
-        "2v2".to_string()
-    } else if contains_ignore_ascii_case(playlist_name, "standard")
-        || contains_ignore_ascii_case(playlist_name, "3v3")
-    {
-        "3v3".to_string()
-    } else {
-        playlist_name.trim_start_matches("Ranked ").to_string()
-    }
+fn playlist_sort_priority(playlist_id: i32, playlist_name: &str) -> i32 {
+    priority(playlist_id, playlist_name, Highlight::Hoops)
 }
 
 fn clean_rank_label(rank: &str) -> String {
@@ -2864,10 +2349,10 @@ mod tests {
         let selected_key = rows[1].key.clone();
         rows[1].rank_label = "Champion I".into();
         rows[1].mmr = Some(1195);
-        rows[1].rank_snapshot = Some(TrackerSnapshot {
+        rows[1].rank_snapshot = Some(MmrSnapshot {
             playlists: HashMap::from([(
                 11,
-                crate::mmr::TrackerPlaylistSnapshot {
+                crate::mmr::MmrPlaylistSnapshot {
                     name: "Ranked Doubles 2v2".into(),
                     rating: 1195,
                     tier_name: "Champion I".into(),
@@ -2883,7 +2368,7 @@ mod tests {
         ] {
             snapshot.playlists.insert(
                 id,
-                crate::mmr::TrackerPlaylistSnapshot {
+                crate::mmr::MmrPlaylistSnapshot {
                     name: name.into(),
                     rating: 1050,
                     tier_name: "Diamond III".into(),
@@ -3003,7 +2488,7 @@ mod tests {
             renderer.capture(&ctx, &output, [900.0, 650.0], path.as_deref());
         }
     }
-    use crate::mmr::TrackerPlaylistSnapshot;
+    use crate::mmr::MmrPlaylistSnapshot;
 
     #[test]
     fn scoreboard_team_names_are_compacted_unicode_safely() {
@@ -3052,7 +2537,7 @@ mod tests {
         mode: SessionMode,
         local_team: Option<u8>,
         is_replay: bool,
-        local_mmr: Option<&'a TrackerSnapshot>,
+        local_mmr: Option<&'a MmrSnapshot>,
         history_summaries: &'a HashMap<String, PlayerHistorySummary>,
     ) -> DashboardRowsContext<'a> {
         DashboardRowsContext {
@@ -3097,10 +2582,10 @@ mod tests {
     }
     #[test]
     fn crown_includes_local_ratings_shares_ties_and_skips_bots() {
-        let rating = |rating| TrackerSnapshot {
+        let rating = |rating| MmrSnapshot {
             playlists: HashMap::from([(
                 11,
-                TrackerPlaylistSnapshot {
+                MmrPlaylistSnapshot {
                     name: "Doubles".into(),
                     tier_name: "Diamond II".into(),
                     rating,
@@ -3201,10 +2686,10 @@ mod tests {
             show_bots: false,
             ..Default::default()
         };
-        let mut snapshot = TrackerSnapshot::default();
+        let mut snapshot = MmrSnapshot::default();
         snapshot.playlists.insert(
             11,
-            TrackerPlaylistSnapshot {
+            MmrPlaylistSnapshot {
                 name: "Ranked Doubles 2v2".to_string(),
                 rating: 1100,
                 matches: Some(20),
@@ -3213,7 +2698,7 @@ mod tests {
         );
         snapshot.playlists.insert(
             13,
-            TrackerPlaylistSnapshot {
+            MmrPlaylistSnapshot {
                 name: "Ranked Standard 3v3".to_string(),
                 rating: 900,
                 matches: Some(15),
@@ -3339,10 +2824,10 @@ mod tests {
         failed.primary_id = "Steam|123|0".into();
         let mut unranked = player("Unranked", 1, 0, false);
         unranked.primary_id = "Steam|456|0".into();
-        unranked.mmr = Some(TrackerSnapshot {
+        unranked.mmr = Some(MmrSnapshot {
             playlists: HashMap::from([(
                 11,
-                TrackerPlaylistSnapshot {
+                MmrPlaylistSnapshot {
                     name: "Ranked Doubles".into(),
                     rating: 944,
                     tier_name: "Unranked".into(),
@@ -3374,10 +2859,10 @@ mod tests {
     #[test]
     fn dashboard_rows_use_local_mmr_snapshot_for_local_player_rank() {
         let config = Config::default();
-        let mut snapshot = TrackerSnapshot::default();
+        let mut snapshot = MmrSnapshot::default();
         snapshot.playlists.insert(
             27,
-            TrackerPlaylistSnapshot {
+            MmrPlaylistSnapshot {
                 name: "Ranked Hoops".to_string(),
                 rating: 989,
                 matches: Some(42),
@@ -3408,11 +2893,11 @@ mod tests {
             show_peak_rank: true,
             ..Default::default()
         };
-        let mut snapshot = TrackerSnapshot::default();
+        let mut snapshot = MmrSnapshot::default();
         for (id, rank, rating) in [(11, "Champion I", 1040), (27, "Diamond III", 1180)] {
             snapshot.playlists.insert(
                 id,
-                TrackerPlaylistSnapshot {
+                MmrPlaylistSnapshot {
                     name: format!("Playlist {id}"),
                     rating,
                     matches: Some(10),
@@ -3452,10 +2937,10 @@ mod tests {
             primary_id: "Steam|123|0".to_string(),
             platform: "Steam".to_string(),
         };
-        let mut local_mmr = TrackerSnapshot::default();
+        let mut local_mmr = MmrSnapshot::default();
         local_mmr.playlists.insert(
             11,
-            TrackerPlaylistSnapshot {
+            MmrPlaylistSnapshot {
                 name: "Ranked Doubles 2v2".to_string(),
                 rating: 1234,
                 matches: Some(20),

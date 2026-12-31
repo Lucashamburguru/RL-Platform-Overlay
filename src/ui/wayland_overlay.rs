@@ -119,6 +119,10 @@ fn visible(state: &AppState, config: &Config) -> bool {
         && (!config.dashboard_enabled || config.dashboard_keep_overlay_enabled)
 }
 
+fn frame_due(ready: bool, last_lobby: bool, lobby: bool, elapsed: Duration) -> bool {
+    ready && (last_lobby != lobby || elapsed >= FRAME_INTERVAL)
+}
+
 fn run(state: &Arc<AppState>, ready: &AtomicBool, stop: &AtomicBool) -> Result<(u64, u64)> {
     let connection = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init(&connection)?;
@@ -159,6 +163,8 @@ fn run(state: &Arc<AppState>, ready: &AtomicBool, stop: &AtomicBool) -> Result<(
     let mut notice = super::encounter_notice::EncounterNotice::default();
     let started = Instant::now();
     let mut last_frame = started.checked_sub(FRAME_INTERVAL).unwrap_or(started);
+    let _wake = state.ui_repaint.bind_wayland_hud(event_loop.get_signal());
+    let mut last_lobby = false;
     let mut frames = 0;
     let mut surfaces = 0;
     ready.store(true, Ordering::Release);
@@ -217,7 +223,10 @@ fn run(state: &Arc<AppState>, ready: &AtomicBool, stop: &AtomicBool) -> Result<(
         if hud.gpu.is_none() {
             hud.gpu = Some(Gpu::new(&connection, layer.wl_surface(), size)?);
         }
-        if !hud.frame_ready || last_frame.elapsed() < FRAME_INTERVAL {
+        // Compare with the last presented frame so input during a pending
+        // compositor callback still takes priority once that callback arrives.
+        let lobby = state.flags.is_visible.load(Ordering::SeqCst);
+        if !frame_due(hud.frame_ready, last_lobby, lobby, last_frame.elapsed()) {
             continue;
         }
         let gpu = hud.gpu.as_mut().unwrap();
@@ -234,7 +243,6 @@ fn run(state: &Arc<AppState>, ready: &AtomicBool, stop: &AtomicBool) -> Result<(
             viewport.native_pixels_per_point = Some(hud.scale as f32);
         }
         let mut frame = ctx.run_ui(input, |_ui| {
-            let lobby = state.flags.is_visible.load(Ordering::SeqCst);
             if lobby {
                 super::lobby_overlay::render_overlay(&ctx, state);
                 notice.render(&ctx, state);
@@ -253,6 +261,7 @@ fn run(state: &Arc<AppState>, ready: &AtomicBool, stop: &AtomicBool) -> Result<(
         layer.wl_surface().frame(&qh, layer.wl_surface().clone());
         hud.frame_ready = false;
         gpu.paint(&ctx, &mut frame, size)?;
+        last_lobby = lobby;
         frames += 1;
         last_frame = Instant::now();
     }
@@ -522,6 +531,16 @@ mod tests {
         assert!(enabled(true, None));
         assert!(!enabled(true, Some("0")));
         assert!(!enabled(false, Some("1")));
+    }
+
+    #[test]
+    fn hotkey_changes_bypass_frame_limit_but_wait_for_compositor() {
+        for visible in [true, false] {
+            assert!(frame_due(true, !visible, visible, Duration::ZERO));
+            assert!(!frame_due(false, !visible, visible, FRAME_INTERVAL));
+            assert!(!frame_due(true, visible, visible, Duration::ZERO));
+            assert!(frame_due(true, visible, visible, FRAME_INTERVAL));
+        }
     }
 
     #[test]

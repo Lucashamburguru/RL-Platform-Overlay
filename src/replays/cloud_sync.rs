@@ -1,4 +1,4 @@
-use super::{mark_replays_uploaded, set_status, usize_to_u32_saturating};
+use super::{mark_replays_uploaded_if, set_status, usize_to_u32_saturating};
 use crate::json_utils::number_field_i32;
 use crate::state::AppState;
 use std::sync::Arc;
@@ -9,49 +9,66 @@ use url::Url;
 const BALLCHASING_API_BASE: &str = "https://ballchasing.com/api/";
 
 pub fn maybe_start_initial_replay_cache_sync(state: &Arc<AppState>) -> bool {
-    if state
-        .system
-        .config
-        .load()
-        .ballchasing_api_key
-        .trim()
-        .is_empty()
-    {
-        return false;
-    }
-
-    if state
-        .replays
-        .initial_cache_sync_started
-        .swap(true, Ordering::SeqCst)
-    {
-        return false;
-    }
-
-    start_sync_replays_task(state.clone())
+    start_sync(state.clone(), true)
 }
 
 pub fn start_sync_replays_task(state: Arc<AppState>) -> bool {
+    start_sync(state, false)
+}
+
+fn start_sync(state: Arc<AppState>, initial: bool) -> bool {
     let Ok(operation_guard) = state.replays.maintenance_gate.clone().try_read_owned() else {
         return false;
     };
-    if state.replays.sync_running.swap(true, Ordering::SeqCst) {
-        return false;
-    }
+    let (generation, config) = {
+        let mut publication = state
+            .replays
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let config = state.system.config.load_full();
+        if (initial && publication.initial_sync_started)
+            || config.ballchasing_api_key.trim().is_empty()
+            || state.replays.sync_running.swap(true, Ordering::SeqCst)
+        {
+            return false;
+        }
+        publication.initial_sync_started = true;
+        let message = "Syncing from ballchasing.com...";
+        set_status(&state, message);
+        publication.last_sync_status = Some(message.into());
+        (publication.account_generation, config)
+    };
 
     tokio::spawn(async move {
         let _operation_guard = operation_guard;
-        let state_clone = state.clone();
-        if let Err(e) = run_sync_replays(state).await {
-            set_status(&state_clone, &format!("Error: Sync failed ({e})"));
-            log::error!("Sync replays execution error: {e}");
-        }
-        state_clone
+        let result =
+            run_sync_replays(state.clone(), generation, config.ballchasing_api_key.trim()).await;
+        let mut publication = state
             .replays
-            .sync_running
-            .store(false, Ordering::SeqCst);
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if publication.account_generation == generation {
+            let message = result.unwrap_or_else(|error| format!("Error: Sync failed ({error})"));
+            set_status(&state, &message);
+            publication.last_sync_status = Some(message);
+        }
+        state.replays.sync_running.store(false, Ordering::SeqCst);
+        drop(publication);
+        state.request_ui_repaint();
     });
     true
+}
+
+fn current_account(state: &AppState, generation: u64) -> bool {
+    state
+        .replays
+        .publication
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .account_generation
+        == generation
 }
 
 fn parse_cloud_metadata(
@@ -167,16 +184,11 @@ fn validated_ballchasing_api_url(raw: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-async fn run_sync_replays(state: Arc<AppState>) -> Result<(), String> {
-    let config = state.system.config.load();
-    let api_key = config.ballchasing_api_key.trim().to_string();
-    if api_key.is_empty() {
-        set_status(&state, "Error: API key is empty");
-        return Ok(());
-    }
-
-    set_status(&state, "Syncing from ballchasing.com...");
-
+async fn run_sync_replays(
+    state: Arc<AppState>,
+    generation: u64,
+    api_key: &str,
+) -> Result<String, String> {
     let client = &state.system.ballchasing_client;
 
     let mut next_url = Some(validated_ballchasing_api_url(
@@ -186,23 +198,25 @@ async fn run_sync_replays(state: Arc<AppState>) -> Result<(), String> {
     let mut cloud_entries = Vec::new();
     let mut pages_fetched = 0;
 
-    // Fetch up to 500 replays (capping at 3 pages max to prevent infinite loops)
+    // Bound pagination even if the service repeats a page.
     while let Some(url) = next_url.take() {
         if pages_fetched >= 3 {
             break;
         }
 
+        if !current_account(&state, generation) {
+            return Err("Account changed".into());
+        }
         let response = client
             .get(url.as_str())
-            .header("Authorization", &api_key)
+            .header("Authorization", api_key)
             .send()
             .await
             .map_err(|e| format!("Network request failed: {e}"))?;
 
         let status = response.status();
         if !status.is_success() {
-            set_status(&state, &format!("Error: Sync failed (HTTP {})", status));
-            return Ok(());
+            return Err(format!("HTTP {status}"));
         }
 
         let body = response
@@ -229,49 +243,90 @@ async fn run_sync_replays(state: Arc<AppState>) -> Result<(), String> {
             .transpose()?;
         pages_fetched += 1;
 
-        if next_url.is_some() {
+        if next_url.is_some() && pages_fetched < 3 {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
     let count = fetched_ids.len();
-    state
-        .replays
-        .ballchasing_cloud_count
-        .store(usize_to_u32_saturating(count), Ordering::SeqCst);
-
-    let cloud_entries = cloud_entries
-        .into_iter()
-        .map(|entry| (entry.filename.clone(), entry))
-        .collect();
-    state
-        .replays
-        .cloud_metadata_cache
-        .store(Arc::new(cloud_entries));
-    crate::replay_metadata::refresh_merged_metadata_cache(&state);
-
-    // Update config cache with these formatted filenames
-    let filenames: Vec<String> = fetched_ids
-        .into_iter()
-        .map(|id| format!("{}.replay", id.to_lowercase()))
-        .collect();
-    let added = mark_replays_uploaded(&state, &filenames).map_err(|error| {
-        format!("Fetched {count} remote replays, but could not save upload membership: {error}")
-    })?;
-
-    set_status(
-        &state,
-        &format!(
-            "Success: Synced {} replays (added {} new to local cache)",
-            count, added
-        ),
-    );
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let entries = cloud_entries
+            .into_iter()
+            .map(|entry| (entry.filename.clone(), entry))
+            .collect();
+        {
+            let publication = state
+                .replays
+                .publication
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if publication.account_generation != generation {
+                return Err("Account changed".into());
+            }
+            state
+                .replays
+                .ballchasing_cloud_count
+                .store(usize_to_u32_saturating(count), Ordering::SeqCst);
+            state.replays.cloud_metadata_cache.store(Arc::new(entries));
+        }
+        crate::replay_metadata::refresh_merged_metadata_cache(&state);
+        let filenames: Vec<_> = fetched_ids
+            .into_iter()
+            .map(|id| format!("{}.replay", id.to_lowercase()))
+            .collect();
+        if !current_account(&state, generation) {
+            return Err("Account changed".into());
+        }
+        let added = mark_replays_uploaded_if(&state, &filenames, || {
+            current_account(&state, generation)
+        })
+        .map_err(|error| {
+            format!("Fetched {count} remote replays, but could not save upload membership: {error}")
+        })?;
+        Ok(format!(
+            "Success: Synced {count} replays (added {added} new to local cache)"
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_gate_does_not_consume_initial_sync_and_key_reuse_invalidates_old_work() {
+        let state = AppState::new();
+        state.update_config(|c| c.ballchasing_api_key = "a".into());
+        let _busy = state.replays.maintenance_gate.try_write().unwrap();
+        assert!(!maybe_start_initial_replay_cache_sync(&state));
+        let generation = {
+            let mut publication = state.replays.publication.lock().unwrap();
+            assert!(!publication.initial_sync_started);
+            publication.initial_sync_started = true;
+            publication.last_sync_status = Some("old sync".into());
+            set_status(&state, "old sync");
+            publication.account_generation
+        };
+        state.update_config(|c| c.ballchasing_api_key = "b".into());
+        assert!(state.replays.ballchasing_status.lock().unwrap().is_empty());
+        set_status(&state, "Uploading");
+        state.update_config(|c| c.ballchasing_api_key = "a".into());
+        assert!(!current_account(&state, generation));
+        assert_eq!(
+            *state.replays.ballchasing_status.lock().unwrap(),
+            "Uploading"
+        );
+        assert!(
+            !state
+                .replays
+                .publication
+                .lock()
+                .unwrap()
+                .initial_sync_started
+        );
+    }
 
     #[test]
     fn cloud_metadata_keeps_game_identity_separate_from_download_identity() {

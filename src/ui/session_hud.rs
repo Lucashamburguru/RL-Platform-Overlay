@@ -1,4 +1,4 @@
-use crate::mmr::TrackerSnapshot;
+use crate::mmr::MmrSnapshot;
 use crate::session::{
     SessionMode, SessionModeRecord, SessionOverlayDisplay, SessionState, format_win_rate,
 };
@@ -269,7 +269,7 @@ fn session_mode_playlist_id(session_mode: SessionMode) -> Option<i32> {
     session_mode.ranked_playlist_id()
 }
 
-fn playlist_rating(snapshot: Option<&TrackerSnapshot>, playlist_id: i32) -> Option<i32> {
+fn playlist_rating(snapshot: Option<&MmrSnapshot>, playlist_id: i32) -> Option<i32> {
     snapshot?
         .playlists
         .get(&playlist_id)

@@ -128,7 +128,10 @@ async fn run_replay_upload(state: Arc<AppState>, startup_scan: bool) -> Result<(
     }
 
     let replays_dir = PathBuf::from(folder_str);
-    if !replays_dir.exists() || !replays_dir.is_dir() {
+    if !tokio::fs::metadata(&replays_dir)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
         if !startup_scan && config.ballchasing_enabled {
             set_status(&state, "Error: Replays folder does not exist");
         }
@@ -328,7 +331,7 @@ async fn automatic_replay_files_in_dir(
 }
 
 async fn pending_replay_files(
-    state: &AppState,
+    state: &Arc<AppState>,
     replays_dir: &Path,
 ) -> Result<Vec<ReplayFile>, std::io::Error> {
     let mut pending = Vec::new();
@@ -370,6 +373,16 @@ impl UploadPolicy<'_> {
     }
 }
 
+async fn validate_and_hash(data: Vec<u8>) -> Result<(Vec<u8>, String), String> {
+    tokio::task::spawn_blocking(move || {
+        crate::replay_metadata::validate_replay_bytes_strict(&data)?;
+        let hash = format!("{:x}", Sha256::digest(&data));
+        Ok((data, hash))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 async fn upload_file_to(
     state: &Arc<AppState>,
     policy: UploadPolicy<'_>,
@@ -378,21 +391,23 @@ async fn upload_file_to(
     file_bytes: Vec<u8>,
     modified_unix_ms: Option<i64>,
 ) -> Result<UploadStatus, String> {
-    crate::replay_metadata::validate_replay_bytes_strict(&file_bytes)
+    let (file_bytes, content_hash) = validate_and_hash(file_bytes)
+        .await
         .map_err(|error| format!("Replay failed validation and was not uploaded: {error}"))?;
 
     let file_size = file_bytes.len() as u64;
-    let content_hash = format!("{:x}", Sha256::digest(&file_bytes));
     // Acquire ownership before checking persistence, and hold it until publication.
     // A cancelled owner releases this guard; waiters then recheck the ledger.
     let lock = content_lock(state, &content_hash);
-    let _claim = lock.lock().await;
+    let claim = lock.lock_owned().await;
     let part = wreq::multipart::Part::bytes(file_bytes)
         .file_name(filename.to_string())
         .mime_str("application/octet-stream")
         .map_err(|e| format!("Failed to create multipart part: {e}"))?;
-    let content_already_uploaded = {
-        let guard = state
+    let query_state = state.clone();
+    let hash = content_hash.clone();
+    let content_already_uploaded = tokio::task::spawn_blocking(move || {
+        let guard = query_state
             .replays
             .ledger_conn
             .lock()
@@ -400,11 +415,22 @@ async fn upload_file_to(
         let conn = guard
             .as_ref()
             .ok_or_else(|| "Replay upload ledger is unavailable".to_string())?;
-        crate::replay_ledger::contains_content_hash(conn, &content_hash)
-            .map_err(|error| format!("Could not query replay upload ledger: {error}"))?
-    };
+        crate::replay_ledger::contains_content_hash(conn, &hash)
+            .map_err(|error| format!("Could not query replay upload ledger: {error}"))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if content_already_uploaded {
-        record_verified_upload(state, filename, &content_hash, file_size, modified_unix_ms)?;
+        store_verified_replay(
+            state,
+            claim,
+            filename,
+            content_hash,
+            None,
+            file_size,
+            modified_unix_ms,
+        )
+        .await?;
         return Ok(UploadStatus::Duplicate);
     }
 
@@ -426,7 +452,16 @@ async fn upload_file_to(
     let response = response_result.map_err(|e| format!("Network request failed: {e}"))?;
     let status_code = response.status().as_u16();
     if UploadStatus::from_status_code(status_code).is_cached_success() {
-        record_verified_upload(state, filename, &content_hash, file_size, modified_unix_ms)?;
+        store_verified_replay(
+            state,
+            claim,
+            filename,
+            content_hash,
+            None,
+            file_size,
+            modified_unix_ms,
+        )
+        .await?;
     }
     Ok(UploadStatus::from_status_code(status_code))
 }
@@ -479,23 +514,29 @@ async fn replay_file_details(path: &Path) -> Option<(u64, i64)> {
     Some((metadata.len(), modified_unix_ms))
 }
 
-async fn replay_is_known_unchanged(state: &AppState, replay: &ReplayFile) -> bool {
+async fn replay_is_known_unchanged(state: &Arc<AppState>, replay: &ReplayFile) -> bool {
     let Some((file_size, modified_unix_ms)) = replay_file_details(&replay.path).await else {
         return false;
     };
-    let guard = state
-        .replays
-        .ledger_conn
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let Some(conn) = guard.as_ref() else {
-        return false;
-    };
-    crate::replay_ledger::matches_uploaded_file(conn, &replay.filename, file_size, modified_unix_ms)
-        .unwrap_or_else(|error| {
-            log::error!("Failed to query replay upload ledger: {error}");
-            false
-        })
+    let state = state.clone();
+    let filename = replay.filename.clone();
+    tokio::task::spawn_blocking(move || {
+        let guard = state
+            .replays
+            .ledger_conn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(conn) = guard.as_ref() else {
+            return false;
+        };
+        crate::replay_ledger::matches_uploaded_file(conn, &filename, file_size, modified_unix_ms)
+            .unwrap_or_else(|error| {
+                log::error!("Failed to query replay upload ledger: {error}");
+                false
+            })
+    })
+    .await
+    .unwrap_or(false)
 }
 
 pub fn start_bulk_upload_task(state: Arc<AppState>) {
@@ -543,7 +584,10 @@ async fn run_bulk_upload(state: Arc<AppState>) -> Result<(), String> {
     }
 
     let replays_dir = PathBuf::from(folder_str);
-    if !replays_dir.exists() || !replays_dir.is_dir() {
+    if !tokio::fs::metadata(&replays_dir)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
         set_status(&state, "Error: Replays folder does not exist");
         finish_bulk_upload(&state, "Replays folder does not exist");
         return Ok(());
@@ -960,6 +1004,43 @@ fn push_event(progress: &mut ReplayUploadProgress, event: String) {
     }
 }
 
+// Move the content claim into the worker so cancellation during a write
+// cannot release a waiting upload before SQLite commits.
+async fn store_verified_replay(
+    state: &Arc<AppState>,
+    claim: tokio::sync::OwnedMutexGuard<()>,
+    filename: &str,
+    content_hash: String,
+    remote_id: Option<&str>,
+    file_size: u64,
+    modified_unix_ms: Option<i64>,
+) -> Result<(), String> {
+    let filename = filename.to_owned();
+    let remote_id = remote_id.map(str::to_owned);
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _claim = claim;
+        record_verified_replay(
+            &state,
+            crate::replay_ledger::UploadedReplay {
+                filename: &filename,
+                content_hash: Some(&content_hash),
+                remote_replay_id: remote_id.as_deref(),
+                file_size: Some(file_size),
+                modified_unix_ms,
+                status: if remote_id.is_some() {
+                    "remote"
+                } else {
+                    "uploaded"
+                },
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
 fn record_verified_upload(
     state: &Arc<AppState>,
     filename: &str,
@@ -1002,7 +1083,6 @@ fn refresh_upload_ledger_snapshot(state: &AppState, conn: &rusqlite::Connection)
     match crate::replay_ledger::filenames(conn) {
         Ok(filenames) => {
             state.replays.uploaded_replays.store(Arc::new(filenames));
-            state.replays.ledger_revision.fetch_add(1, Ordering::SeqCst);
         }
         Err(error) => log::error!("Failed to refresh replay upload ledger: {error}"),
     }
@@ -1011,6 +1091,14 @@ fn refresh_upload_ledger_snapshot(state: &AppState, conn: &rusqlite::Connection)
 pub fn mark_replays_uploaded(
     state: &Arc<AppState>,
     filenames: &[String],
+) -> Result<usize, crate::replay_ledger::ReplayLedgerError> {
+    mark_replays_uploaded_if(state, filenames, || true)
+}
+
+fn mark_replays_uploaded_if(
+    state: &Arc<AppState>,
+    filenames: &[String],
+    current: impl Fn() -> bool,
 ) -> Result<usize, crate::replay_ledger::ReplayLedgerError> {
     if filenames.is_empty() {
         return Ok(0);
@@ -1025,7 +1113,7 @@ pub fn mark_replays_uploaded(
             std::io::Error::other("Replay upload ledger is unavailable"),
         ));
     };
-    let added = crate::replay_ledger::record_remote_batch(conn, filenames)?;
+    let added = crate::replay_ledger::record_remote_batch_if(conn, filenames, current)?;
     refresh_upload_ledger_snapshot(state, conn);
     Ok(added)
 }
@@ -1069,7 +1157,6 @@ pub fn clear_upload_ledger(state: &AppState) -> Result<(), String> {
         .ok_or_else(|| "Replay upload ledger is unavailable".to_string())?;
     crate::replay_ledger::clear(conn).map_err(|error| error.to_string())?;
     state.replays.uploaded_replays.store(Arc::new(Vec::new()));
-    state.replays.ledger_revision.fetch_add(1, Ordering::SeqCst);
     Ok(())
 }
 

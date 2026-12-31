@@ -310,10 +310,10 @@ fn player_publication_keeps_concurrent_mmr_updates_and_latest_game_stats() {
         primary_id: "Epic|2|0".into(),
         ..Default::default()
     };
-    let mut rank = crate::mmr::TrackerSnapshot::default();
+    let mut rank = crate::mmr::MmrSnapshot::default();
     rank.playlists.insert(
         13,
-        crate::mmr::TrackerPlaylistSnapshot {
+        crate::mmr::MmrPlaylistSnapshot {
             name: "Standard".into(),
             rating: 0,
             tier_name: "Champion I".into(),
@@ -366,14 +366,14 @@ fn store_players_preserves_existing_mmr_when_update_omits_it() {
     let mut playlists = std::collections::HashMap::new();
     playlists.insert(
         13,
-        crate::mmr::TrackerPlaylistSnapshot {
+        crate::mmr::MmrPlaylistSnapshot {
             name: "Ranked Doubles 2v2".to_string(),
             rating: 1234,
             matches: Some(10),
             tier_name: "Champion I".to_string(),
         },
     );
-    let snapshot = crate::mmr::TrackerSnapshot {
+    let snapshot = crate::mmr::MmrSnapshot {
         playlists,
         peak_rating: None,
         last_updated: Some("now".to_string()),

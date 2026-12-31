@@ -2,7 +2,7 @@ use crate::state::{AppState, Config};
 use eframe::egui;
 use std::sync::Arc;
 
-use super::common::{SETTINGS_LABEL_TEXT_SIZE, contains_ignore_ascii_case, debug_status_row};
+use super::common::{SETTINGS_LABEL_TEXT_SIZE, debug_status_row};
 
 pub(super) fn render_local_mmr_panel(
     ui: &mut egui::Ui,
@@ -137,57 +137,10 @@ pub(super) fn render_local_mmr_panel(
         });
 }
 
-fn ranked_playlist_sort_priority(playlist_id: i32, playlist_name: &str) -> i32 {
-    if playlist_id == 10
-        || contains_ignore_ascii_case(playlist_name, "duel")
-        || contains_ignore_ascii_case(playlist_name, "1v1")
-    {
-        0
-    } else if playlist_id == 11
-        || contains_ignore_ascii_case(playlist_name, "doubles")
-        || contains_ignore_ascii_case(playlist_name, "2v2")
-    {
-        1
-    } else if playlist_id == 13
-        || contains_ignore_ascii_case(playlist_name, "standard")
-        || contains_ignore_ascii_case(playlist_name, "3v3")
-    {
-        2
-    } else if playlist_id == 0
-        || contains_ignore_ascii_case(playlist_name, "unranked")
-        || contains_ignore_ascii_case(playlist_name, "un-ranked")
-        || contains_ignore_ascii_case(playlist_name, "casual")
-    {
-        3
-    } else {
-        10
-    }
-}
+use super::playlist::{Highlight, compact_playlist_name, priority};
 
-fn compact_playlist_name(playlist_name: &str) -> String {
-    if contains_ignore_ascii_case(playlist_name, "duel")
-        || contains_ignore_ascii_case(playlist_name, "1v1")
-    {
-        "1v1".to_string()
-    } else if contains_ignore_ascii_case(playlist_name, "doubles")
-        || contains_ignore_ascii_case(playlist_name, "2v2")
-    {
-        "2v2".to_string()
-    } else if contains_ignore_ascii_case(playlist_name, "standard")
-        || contains_ignore_ascii_case(playlist_name, "3v3")
-    {
-        "3v3".to_string()
-    } else if contains_ignore_ascii_case(playlist_name, "unranked")
-        || contains_ignore_ascii_case(playlist_name, "un-ranked")
-        || contains_ignore_ascii_case(playlist_name, "casual")
-    {
-        "Casual".to_string()
-    } else {
-        playlist_name
-            .trim_start_matches("Ranked ")
-            .trim()
-            .to_string()
-    }
+fn ranked_playlist_sort_priority(playlist_id: i32, playlist_name: &str) -> i32 {
+    priority(playlist_id, playlist_name, Highlight::Casual)
 }
 
 fn render_mmr_delta(ui: &mut egui::Ui, delta: Option<i32>) {

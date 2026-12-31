@@ -212,6 +212,8 @@ pub fn handle_hud_hotkey_event(state: &Arc<AppState>, pressed: bool, source: &st
             );
         }
     }
+    #[cfg(target_os = "linux")]
+    state.ui_repaint.wake_wayland_hud();
     state.request_ui_repaint();
 }
 
@@ -452,6 +454,8 @@ fn handle_controller_hotkey(
     } else if pressed_controller_hotkeys.remove(&key) && !config.hotkey_toggle {
         state.flags.is_visible.store(false, Ordering::SeqCst);
     }
+    #[cfg(target_os = "linux")]
+    state.ui_repaint.wake_wayland_hud();
     state.request_ui_repaint();
 }
 

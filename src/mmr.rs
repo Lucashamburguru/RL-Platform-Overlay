@@ -1,25 +1,16 @@
-use crate::state::{AppState, LocalPlayerIdentity, PlayerInfo, PlayerKey, PlayerMap};
+use crate::state::{AppState, LocalPlayerIdentity, PlayerInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
-use tokio::time::sleep;
+mod lobby;
+pub use lobby::start_mmr_fetch_task;
 
 const MMR_TRACKER_API_HOST: &str = "https://api.tracker.gg";
-const MMR_API_V2_HOST: &str = "https://mmr.kmdw.dev";
-const MMR_TRACKED_PLAYLIST_IDS: [i32; 12] = [0, 10, 11, 12, 13, 27, 28, 29, 30, 34, 61, 63];
-const MMR_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
-
-#[derive(Debug, Clone)]
-struct MmrCacheEntry {
-    snapshot: MmrSnapshot,
-    fetched_at: Instant,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MmrPlayer {
     pub platform: String,
@@ -64,12 +55,6 @@ pub struct MmrSnapshot {
     pub current_season: Option<i32>,
 }
 
-// Compatibility aliases keep the existing rendering modules source-compatible while the
-// provider boundary uses provider-neutral names.
-pub type TrackerPlayer = MmrPlayer;
-pub type TrackerPlaylistSnapshot = MmrPlaylistSnapshot;
-pub type TrackerSnapshot = MmrSnapshot;
-
 type MmrProviderFuture<'a> =
     Pin<Box<dyn Future<Output = Result<MmrSnapshot, MmrError>> + Send + 'a>>;
 
@@ -92,9 +77,6 @@ enum MmrProviderId {
 }
 
 const DEFAULT_MMR_PROVIDER: MmrProviderId = MmrProviderId::Hosted;
-// Disabled while the fallback provider restricts automated traffic.
-const MMR_FALLBACK_ENABLED: bool = false;
-
 struct MmrApiV2Provider;
 struct TrackerProvider;
 struct HostedProvider;
@@ -102,7 +84,6 @@ struct HostedProvider;
 static MMR_API_V2_PROVIDER: MmrApiV2Provider = MmrApiV2Provider;
 static TRACKER_PROVIDER: TrackerProvider = TrackerProvider;
 static HOSTED_PROVIDER: HostedProvider = HostedProvider;
-static PRIMARY_RETRY_AFTER: Mutex<Option<Instant>> = Mutex::new(None);
 static TRACKER_CLIENT: LazyLock<Result<wreq::Client, String>> =
     LazyLock::new(|| build_tracker_client().map_err(|error| error.to_string()));
 
@@ -156,7 +137,7 @@ fn self_hosted_mmr_api_host() -> Option<String> {
 }
 
 fn is_tracked_playlist(playlist_id: i32) -> bool {
-    MMR_TRACKED_PLAYLIST_IDS.contains(&playlist_id)
+    crate::rank_playlists::name(playlist_id).is_some()
 }
 
 fn epic_tracker_account<'a>(name: &'a str, account_id: &'a str) -> &'a str {
@@ -179,7 +160,7 @@ fn epic_tracker_account<'a>(name: &'a str, account_id: &'a str) -> &'a str {
     }
 }
 
-fn tracker_api_url(player: &TrackerPlayer) -> String {
+fn tracker_api_url(player: &MmrPlayer) -> String {
     let (tracker_platform, use_id) = match player.platform.to_lowercase().as_str() {
         "steam" => ("steam", true),
         "ps4" | "ps5" | "psn" | "playstation" => ("psn", false),
@@ -341,8 +322,8 @@ fn tracker_request(client: &wreq::Client, url: &str) -> wreq::RequestBuilder {
 pub async fn fetch_tracker_snapshot(
     client: &wreq::Client,
     cache: Option<&std::sync::Mutex<HashMap<String, String>>>,
-    player: &TrackerPlayer,
-) -> Result<TrackerSnapshot, MmrError> {
+    player: &MmrPlayer,
+) -> Result<MmrSnapshot, MmrError> {
     let mut resolved_player = player.clone();
     let platform_lower = player.platform.to_lowercase();
     if (platform_lower == "xbox"
@@ -402,12 +383,12 @@ pub async fn fetch_tracker_snapshot(
     extract_tracker_stats(&payload).ok_or(MmrError::ExtractStats)
 }
 
-fn extract_tracker_stats(payload: &Value) -> Option<TrackerSnapshot> {
+fn extract_tracker_stats(payload: &Value) -> Option<MmrSnapshot> {
     let data = payload.get("data")?;
     let metadata = data.get("metadata");
     let segments = data.get("segments")?.as_array()?;
 
-    let mut snapshot = TrackerSnapshot {
+    let mut snapshot = MmrSnapshot {
         last_updated: metadata
             .and_then(|v| v.get("lastUpdated"))
             .and_then(|v| v.get("value"))
@@ -506,7 +487,7 @@ fn extract_tracker_stats(payload: &Value) -> Option<TrackerSnapshot> {
 
         snapshot.playlists.insert(
             playlist_id,
-            TrackerPlaylistSnapshot {
+            MmrPlaylistSnapshot {
                 name,
                 rating,
                 matches,
@@ -527,7 +508,7 @@ impl MmrProvider for TrackerProvider {
         &'a self,
         client: &'a wreq::Client,
         xuid_cache: Option<&'a std::sync::Mutex<HashMap<String, String>>>,
-        player: &'a TrackerPlayer,
+        player: &'a MmrPlayer,
     ) -> MmrProviderFuture<'a> {
         Box::pin(fetch_tracker_snapshot(client, xuid_cache, player))
     }
@@ -542,7 +523,7 @@ impl MmrProvider for MmrApiV2Provider {
         &'a self,
         client: &'a wreq::Client,
         _xuid_cache: Option<&'a std::sync::Mutex<HashMap<String, String>>>,
-        player: &'a TrackerPlayer,
+        player: &'a MmrPlayer,
     ) -> MmrProviderFuture<'a> {
         Box::pin(fetch_mmr_api_v2_snapshot(client, player))
     }
@@ -557,13 +538,13 @@ impl MmrProvider for HostedProvider {
         &'a self,
         _client: &'a wreq::Client,
         _xuid_cache: Option<&'a std::sync::Mutex<HashMap<String, String>>>,
-        player: &'a TrackerPlayer,
+        player: &'a MmrPlayer,
     ) -> MmrProviderFuture<'a> {
         Box::pin(fetch_hosted(player, false))
     }
 }
 
-async fn fetch_hosted(player: &TrackerPlayer, progress: bool) -> Result<MmrSnapshot, MmrError> {
+async fn fetch_hosted(player: &MmrPlayer, progress: bool) -> Result<MmrSnapshot, MmrError> {
     let text = crate::mmr_service::fetch_skills(&rocket_league_player_id(player), progress).await?;
     mmr_api_v2_snapshot(serde_json::from_str(&text)?)
 }
@@ -571,90 +552,11 @@ async fn fetch_hosted(player: &TrackerPlayer, progress: bool) -> Result<MmrSnaps
 pub async fn fetch_mmr_snapshot(
     client: &wreq::Client,
     xuid_cache: Option<&std::sync::Mutex<HashMap<String, String>>>,
-    player: &TrackerPlayer,
-) -> Result<TrackerSnapshot, MmrError> {
-    if !MMR_FALLBACK_ENABLED {
-        return default_mmr_provider()
-            .fetch(client, xuid_cache, player)
-            .await;
-    }
-    fetch_with_fallback(
-        default_mmr_provider(),
-        mmr_provider(MmrProviderId::MmrApiV2),
-        &PRIMARY_RETRY_AFTER,
-        client,
-        xuid_cache,
-        player,
-    )
-    .await
-}
-
-async fn fetch_with_fallback(
-    primary: &dyn MmrProvider,
-    fallback: &dyn MmrProvider,
-    retry_after: &Mutex<Option<Instant>>,
-    client: &wreq::Client,
-    xuid_cache: Option<&Mutex<HashMap<String, String>>>,
-    player: &TrackerPlayer,
-) -> Result<TrackerSnapshot, MmrError> {
-    let cooling_down = retry_after
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some_and(|until| Instant::now() < until);
-    if !cooling_down {
-        match primary.fetch(client, xuid_cache, player).await {
-            Ok(snapshot) if !snapshot.playlists.is_empty() || snapshot.peak_rating.is_some() => {
-                return Ok(snapshot);
-            }
-            Ok(_) => {
-                log::warn!(
-                    "{} returned no playlist data; trying {}.",
-                    primary.name(),
-                    fallback.name()
-                );
-            }
-            Err(MmrError::ProviderResponse(ref message)) if provider_access_denied(message) => {
-                *retry_after.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + Duration::from_secs(300));
-                log::warn!(
-                    "{} received PsyNet AccessDenied; using {} for five minutes.",
-                    primary.name(),
-                    fallback.name()
-                );
-            }
-            Err(MmrError::HttpStatus(status))
-                if status == 403 || status == 429 || (500..=599).contains(&status) =>
-            {
-                *retry_after.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + Duration::from_secs(60));
-                log::warn!(
-                    "{} returned HTTP {status}; using {} for one minute.",
-                    primary.name(),
-                    fallback.name()
-                );
-            }
-            Err(MmrError::ApiRequest(error)) => {
-                *retry_after.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + Duration::from_secs(60));
-                log::warn!(
-                    "{} request failed: {error}; using {} for one minute.",
-                    primary.name(),
-                    fallback.name()
-                );
-            }
-            Err(error) => {
-                log::warn!(
-                    "{} failed: {error}; trying {}.",
-                    primary.name(),
-                    fallback.name()
-                );
-            }
-        }
-    }
-    fallback
+    player: &MmrPlayer,
+) -> Result<MmrSnapshot, MmrError> {
+    default_mmr_provider()
         .fetch(client, xuid_cache, player)
         .await
-        .inspect_err(|error| log::warn!("{} fallback failed: {error}", fallback.name()))
 }
 
 #[derive(Deserialize)]
@@ -682,10 +584,11 @@ struct MmrApiV2Playlist {
 
 async fn fetch_mmr_api_v2_snapshot(
     client: &wreq::Client,
-    player: &TrackerPlayer,
-) -> Result<TrackerSnapshot, MmrError> {
+    player: &MmrPlayer,
+) -> Result<MmrSnapshot, MmrError> {
     let primary_id = rocket_league_player_id(player);
-    let host = self_hosted_mmr_api_host().unwrap_or_else(|| MMR_API_V2_HOST.to_string());
+    let host = self_hosted_mmr_api_host()
+        .ok_or_else(|| MmrError::ProviderResponse("No MMR endpoint configured".into()))?;
     let url = format!(
         "{host}/get-skills?playerId={}",
         urlencoding::encode(&primary_id)
@@ -707,13 +610,13 @@ async fn fetch_mmr_api_v2_snapshot(
     mmr_api_v2_snapshot(response)
 }
 
-fn mmr_api_v2_snapshot(response: MmrApiV2Response) -> Result<TrackerSnapshot, MmrError> {
+fn mmr_api_v2_snapshot(response: MmrApiV2Response) -> Result<MmrSnapshot, MmrError> {
     if let Some(error) = response.error.filter(|error| !error.trim().is_empty()) {
         return Err(MmrError::ProviderResponse(error));
     }
     if response.traffic_notice.is_some() {
         return Err(MmrError::ProviderResponse(
-            "Rocket League MMR is restricting automated traffic and returned a notice instead of ranks. Provider access must be restored before this fallback can supply rank data."
+            "Rocket League MMR is restricting automated traffic and returned a notice instead of ranks. Provider access must be restored before this provider can supply rank data."
                 .to_string(),
         ));
     }
@@ -735,14 +638,14 @@ fn mmr_api_v2_snapshot(response: MmrApiV2Response) -> Result<TrackerSnapshot, Mm
         }),
         _ => None,
     };
-    let mut snapshot = TrackerSnapshot {
+    let mut snapshot = MmrSnapshot {
         rewards,
         ..Default::default()
     };
     for playlist in playlists {
-        if !is_tracked_playlist(playlist.id) {
+        let Some(name) = crate::rank_playlists::name(playlist.id) else {
             continue;
-        }
+        };
         if let Some(sigma) = response
             .sigma
             .get(playlist.id.to_string())
@@ -755,8 +658,8 @@ fn mmr_api_v2_snapshot(response: MmrApiV2Response) -> Result<TrackerSnapshot, Mm
         }
         snapshot.playlists.insert(
             playlist.id,
-            TrackerPlaylistSnapshot {
-                name: playlist_name(playlist.id).to_string(),
+            MmrPlaylistSnapshot {
+                name: name.to_string(),
                 rating: playlist.mmr,
                 matches: None,
                 tier_name: rank_label(playlist.tier, playlist.division),
@@ -771,7 +674,7 @@ fn mmr_api_v2_snapshot(response: MmrApiV2Response) -> Result<TrackerSnapshot, Mm
     Ok(snapshot)
 }
 
-fn rocket_league_player_id(player: &TrackerPlayer) -> String {
+fn rocket_league_player_id(player: &MmrPlayer) -> String {
     if player.primary_id.matches('|').count() >= 2 {
         return player.primary_id.clone();
     }
@@ -783,24 +686,6 @@ fn rocket_league_player_id(player: &TrackerPlayer) -> String {
         _ => "Epic",
     };
     format!("{platform}|{}|0", player.player_id)
-}
-
-fn playlist_name(playlist_id: i32) -> &'static str {
-    match playlist_id {
-        0 => "Casual",
-        10 => "Ranked Duel 1v1",
-        11 => "Ranked Doubles 2v2",
-        12 => "Solo Standard 3v3",
-        13 => "Ranked Standard 3v3",
-        27 => "Ranked Hoops",
-        28 => "Ranked Rumble",
-        29 => "Ranked Dropshot",
-        30 => "Ranked Snow Day",
-        34 => "Tournament",
-        61 => "Ranked Quads 4v4",
-        63 => "Playlist 63",
-        _ => "Unknown Playlist",
-    }
 }
 
 fn rank_label(tier: i32, division: Option<i32>) -> String {
@@ -844,314 +729,7 @@ fn tier_name(tier: i32) -> &'static str {
         .unwrap_or("Unknown Rank")
 }
 
-type LobbyTarget = (PlayerKey, String, TrackerPlayer);
-
-#[derive(Default)]
-struct LobbyLookups {
-    cached: Vec<(PlayerKey, TrackerSnapshot)>,
-    pending: Vec<LobbyTarget>,
-}
-
-fn lobby_lookups(
-    players: &PlayerMap,
-    cache: &HashMap<String, MmrCacheEntry>,
-    failed: &HashMap<String, Instant>,
-) -> LobbyLookups {
-    let mut lookups = LobbyLookups::default();
-    if players.len() <= 1 {
-        return lookups;
-    }
-    // The single worker expires cache and cooldown entries before selection.
-    for (key, info) in players.iter() {
-        let Some((id, player)) = tracker_player_from_info(info) else {
-            continue;
-        };
-        if let Some(entry) = cache.get(&id) {
-            if info.mmr.is_none() {
-                lookups.cached.push((key.clone(), entry.snapshot.clone()));
-            }
-        } else if lookups.pending.len() < 8
-            && !failed.contains_key(&id)
-            && !lookups
-                .pending
-                .iter()
-                .any(|(_, existing, _)| existing == &id)
-        {
-            lookups.pending.push((key.clone(), id, player));
-        }
-    }
-    lookups
-}
-
-fn parse_batch(body: &str, ids: &[String]) -> Result<HashMap<String, TrackerSnapshot>, MmrError> {
-    let payload: Value = serde_json::from_str(body)?;
-    let mut snapshots = HashMap::new();
-    for id in ids {
-        if let Some(row) = payload["players"].get(id)
-            && let Ok(response) = serde_json::from_value(row.clone())
-            && let Ok(snapshot) = mmr_api_v2_snapshot(response)
-        {
-            snapshots.insert(id.clone(), snapshot);
-        }
-    }
-    Ok(snapshots)
-}
-
-fn apply_player_mmr(
-    state: &AppState,
-    player_key: &PlayerKey,
-    snapshot: TrackerSnapshot,
-    only_if_missing: bool,
-) {
-    state.game.players.rcu(|players| {
-        let mut players_map = (**players).clone();
-        if let Some(player_info) = players_map
-            .get_mut(player_key)
-            .filter(|p| !p.is_local && (!only_if_missing || p.mmr.is_none()))
-        {
-            player_info.mmr = Some(snapshot.clone());
-        }
-        Arc::new(players_map)
-    });
-    state.request_ui_repaint();
-}
-
-pub fn start_mmr_fetch_task(state: Arc<AppState>) {
-    tokio::spawn(async move {
-        let mut batch_retry_after: Option<Instant> = None;
-        let mut mmr_cache: HashMap<String, MmrCacheEntry> = HashMap::new();
-        let mut failed_fetches = Arc::new(HashMap::<String, Instant>::new());
-        let mut cooldown_until = None;
-
-        loop {
-            // Bound lookup frequency even when lobby state changes rapidly.
-            sleep(Duration::from_secs(2)).await;
-
-            let now = Instant::now();
-            if failed_fetches.values().any(|&deadline| deadline <= now) {
-                Arc::make_mut(&mut failed_fetches).retain(|_, deadline| *deadline > now);
-                state.mmr.failed_lobby_lookups.store(failed_fetches.clone());
-                state.request_ui_repaint();
-            }
-
-            // Clean up expired entries in mmr_cache
-            mmr_cache.retain(|_, entry| entry.fetched_at.elapsed() < MMR_CACHE_TTL);
-
-            // Bound MMR cache capacity
-            const MAX_MMR_CACHE_SIZE: usize = 2000;
-            if mmr_cache.len() > MAX_MMR_CACHE_SIZE {
-                let mut entries: Vec<(String, Instant)> = mmr_cache
-                    .iter()
-                    .map(|(k, e)| (k.clone(), e.fetched_at))
-                    .collect();
-                entries.sort_by_key(|e| e.1);
-                for (key, _) in entries.iter().take(500) {
-                    mmr_cache.remove(key);
-                }
-            }
-
-            if let Some(until) = cooldown_until {
-                if Instant::now() < until {
-                    continue;
-                }
-                cooldown_until = None;
-            }
-
-            if !state.system.config.load().show_lobby_ranks {
-                continue;
-            }
-
-            let LobbyLookups {
-                cached,
-                mut pending,
-            } = lobby_lookups(&state.game.players.load(), &mmr_cache, &failed_fetches);
-            for (key, snapshot) in cached {
-                apply_player_mmr(&state, &key, snapshot, true);
-            }
-
-            if pending.len() > 1
-                && selected_provider() == MmrProviderId::Hosted
-                && batch_retry_after.is_none_or(|until| Instant::now() >= until)
-            {
-                let ids: Vec<_> = pending
-                    .iter()
-                    .map(|(_, _, player)| rocket_league_player_id(player))
-                    .collect();
-                let result = crate::mmr_service::fetch_batch(&ids)
-                    .await
-                    .and_then(|body| parse_batch(&body, &ids));
-                match result {
-                    Ok(mut snapshots) => {
-                        append_tracker_log(
-                            &state,
-                            format!(
-                                "Lobby batch returned {} of {} ranks",
-                                snapshots.len(),
-                                ids.len()
-                            ),
-                        );
-                        pending.retain(|(key, cache_key, player)| {
-                            let Some(snapshot) = snapshots.remove(&rocket_league_player_id(player))
-                            else {
-                                return true;
-                            };
-                            apply_player_mmr(&state, key, snapshot.clone(), false);
-                            mmr_cache.insert(
-                                cache_key.clone(),
-                                MmrCacheEntry {
-                                    snapshot,
-                                    fetched_at: Instant::now(),
-                                },
-                            );
-                            false
-                        });
-                        if pending.is_empty() {
-                            continue;
-                        }
-                    }
-                    Err(MmrError::HttpStatus(401 | 403 | 429)) => {
-                        cooldown_until = Some(Instant::now() + Duration::from_secs(60));
-                        continue;
-                    }
-                    Err(_) => append_tracker_log(
-                        &state,
-                        "Batch unavailable, using individual lookups".into(),
-                    ),
-                }
-                // Avoid repeating a partial batch or hammering an older gateway.
-                batch_retry_after = Some(Instant::now() + Duration::from_secs(30));
-            }
-            if let Some((player_key, cache_key, tracker_player)) = pending.into_iter().next() {
-                let name = tracker_player.player_name.clone();
-                let provider = default_mmr_provider();
-
-                append_tracker_log(
-                    &state,
-                    format!(
-                        "Fetching MMR for {} ({}) via {}",
-                        name,
-                        tracker_player.platform,
-                        provider.name()
-                    ),
-                );
-                match fetch_mmr_snapshot(
-                    &state.system.http_client,
-                    Some(&state.mmr.xuid_gamertag_cache),
-                    &tracker_player,
-                )
-                .await
-                {
-                    Ok(snapshot) => {
-                        append_tracker_log(
-                            &state,
-                            format!(
-                                "Success: Fetched {} ({}). Playlists: {}",
-                                name,
-                                tracker_player.platform,
-                                snapshot.playlists.len()
-                            ),
-                        );
-                        mmr_cache.insert(
-                            cache_key.clone(),
-                            MmrCacheEntry {
-                                snapshot: snapshot.clone(),
-                                fetched_at: Instant::now(),
-                            },
-                        );
-                        apply_player_mmr(&state, &player_key, snapshot, false);
-                    }
-                    Err(e) => {
-                        let backoff = match e {
-                            MmrError::HttpStatus(404) => {
-                                // Cache a missing profile so the lobby does not repeatedly query it.
-                                // Cache an empty MMR snapshot so we don't query this player again.
-                                append_tracker_log(
-                                    &state,
-                                    format!(
-                                        "Cached empty MMR (404/not found) for {} ({})",
-                                        name, tracker_player.platform
-                                    ),
-                                );
-                                let snapshot = TrackerSnapshot::default();
-                                mmr_cache.insert(
-                                    cache_key.clone(),
-                                    MmrCacheEntry {
-                                        snapshot: snapshot.clone(),
-                                        fetched_at: Instant::now(),
-                                    },
-                                );
-                                apply_player_mmr(&state, &player_key, snapshot, false);
-                                None
-                            }
-                            MmrError::HttpStatus(429) => {
-                                append_tracker_log(
-                                    &state,
-                                    format!(
-                                        "Error fetching {} ({}): Rate limited (429)",
-                                        name, tracker_player.platform
-                                    ),
-                                );
-                                log::warn!(
-                                    "MMR fetching rate limited: 429. Cooling down for 60 seconds."
-                                );
-                                Some((60, 300))
-                            }
-                            MmrError::HttpStatus(403) => {
-                                append_tracker_log(
-                                    &state,
-                                    format!(
-                                        "Error fetching {} ({}): Blocked (403)",
-                                        name, tracker_player.platform
-                                    ),
-                                );
-                                log::warn!(
-                                    "MMR fetching blocked: 403. Cooling down for 60 seconds."
-                                );
-                                Some((60, 300))
-                            }
-                            MmrError::ProviderResponse(ref message)
-                                if provider_access_denied(message) =>
-                            {
-                                append_tracker_log(
-                                    &state,
-                                    format!(
-                                        "MMR provider unavailable for {} ({}): upstream PsyNet access denied",
-                                        name, tracker_player.platform
-                                    ),
-                                );
-                                log::warn!(
-                                    "MMR provider's upstream PsyNet access was denied. Cooling down for 5 minutes."
-                                );
-                                Some((300, 300))
-                            }
-                            other => {
-                                let err_str = other.to_string();
-                                append_tracker_log(
-                                    &state,
-                                    format!(
-                                        "Error fetching {} ({}): {}",
-                                        name, tracker_player.platform, err_str
-                                    ),
-                                );
-                                Some((5, 120))
-                            }
-                        };
-                        if let Some((global_delay, player_delay)) = backoff {
-                            let now = Instant::now();
-                            cooldown_until = Some(now + Duration::from_secs(global_delay));
-                            Arc::make_mut(&mut failed_fetches)
-                                .insert(cache_key.clone(), now + Duration::from_secs(player_delay));
-                            state.mmr.failed_lobby_lookups.store(failed_fetches.clone());
-                            state.request_ui_repaint();
-                        }
-                    }
-                }
-            }
-        }
-    });
-}
-
-fn tracker_player_from_info(info: &PlayerInfo) -> Option<(String, TrackerPlayer)> {
+fn tracker_player_from_info(info: &PlayerInfo) -> Option<(String, MmrPlayer)> {
     let platform_lower = info.platform.to_lowercase();
     if info.is_local || info.is_bot || platform_lower == "bot" || platform_lower == "unknown" {
         return None;
@@ -1168,7 +746,7 @@ fn tracker_player_from_info(info: &PlayerInfo) -> Option<(String, TrackerPlayer)
         .unwrap_or_else(|| info.name.clone());
     Some((
         lobby_mmr_cache_key(info),
-        TrackerPlayer {
+        MmrPlayer {
             platform: info.platform.clone(),
             player_name: info.name.clone(),
             player_id: actual_id,
@@ -1252,7 +830,7 @@ fn complete_local_mmr_refresh(
     state: &AppState,
     generation: u64,
     identity: &LocalPlayerIdentity,
-    result: Result<TrackerSnapshot, String>,
+    result: Result<MmrSnapshot, String>,
 ) -> bool {
     let mut coordinator = state
         .mmr
@@ -1397,7 +975,7 @@ pub fn start_local_mmr_refresh(state: Arc<AppState>) {
 
 fn tracker_player_from_identity(
     identity: &crate::state::LocalPlayerIdentity,
-) -> Option<(String, TrackerPlayer)> {
+) -> Option<(String, MmrPlayer)> {
     let info = PlayerInfo {
         name: identity.name.clone(),
         primary_id: identity.primary_id.clone(),
@@ -1429,7 +1007,7 @@ fn append_tracker_log(state: &AppState, message: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{LocalPlayerIdentity, PlayerInfo, PlayerKey, PlayerMap};
+    use crate::state::{LocalPlayerIdentity, PlayerInfo};
 
     #[tokio::test]
     async fn tracker_client_preserves_windows_profile_and_decodes_gzip() {
@@ -1527,7 +1105,7 @@ mod tests {
         for account_id in ["", "*****", "123", "not-an-epic-account-id"] {
             assert_eq!(epic_tracker_account("*****", account_id), "*****");
         }
-        let steam = TrackerPlayer {
+        let steam = MmrPlayer {
             platform: "Steam".into(),
             player_name: "*****".into(),
             player_id: "76561198000000000".into(),
@@ -1607,12 +1185,6 @@ mod tests {
         );
     }
 
-    fn insert_player(players: &mut PlayerMap, player: PlayerInfo) -> PlayerKey {
-        let key = PlayerKey::from_account(&player).expect("test player needs account identity");
-        players.insert(key.clone(), player);
-        key
-    }
-
     fn local_identity(name: &str, account: &str) -> LocalPlayerIdentity {
         LocalPlayerIdentity {
             name: name.to_string(),
@@ -1621,11 +1193,11 @@ mod tests {
         }
     }
 
-    fn local_snapshot(rating: i32) -> TrackerSnapshot {
-        let mut snapshot = TrackerSnapshot::default();
+    fn local_snapshot(rating: i32) -> MmrSnapshot {
+        let mut snapshot = MmrSnapshot::default();
         snapshot.playlists.insert(
             11,
-            TrackerPlaylistSnapshot {
+            MmrPlaylistSnapshot {
                 name: "Ranked Doubles 2v2".to_string(),
                 rating,
                 matches: Some(0),
@@ -1840,206 +1412,9 @@ mod tests {
         assert!(!provider_access_denied("Player was not found"));
     }
 
-    #[tokio::test]
-    async fn fallback_handles_primary_failures_and_empty_results() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct Stub {
-            calls: AtomicUsize,
-            status: u16,
-        }
-        impl MmrProvider for Stub {
-            fn name(&self) -> &'static str {
-                "stub"
-            }
-            fn fetch<'a>(
-                &'a self,
-                _: &'a wreq::Client,
-                _: Option<&'a Mutex<HashMap<String, String>>>,
-                _: &'a MmrPlayer,
-            ) -> MmrProviderFuture<'a> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async move {
-                    match self.status {
-                        200 => Ok(local_snapshot(1234)),
-                        204 => Ok(TrackerSnapshot::default()),
-                        206 => Ok(TrackerSnapshot {
-                            peak_rating: Some(MmrPeakRating {
-                                playlist_name: "Ranked Standard 3v3".into(),
-                                rating: 1642,
-                                tier_name: "Grand Champion I".into(),
-                                season: None,
-                            }),
-                            ..Default::default()
-                        }),
-                        0 => Err(MmrError::ProviderResponse(
-                            "psynet error:{\"Error\":{\"Type\":\"AccessDenied\"}}".into(),
-                        )),
-                        status => Err(MmrError::HttpStatus(status)),
-                    }
-                })
-            }
-        }
-        let client = wreq::Client::new();
-        let player = TrackerPlayer {
-            platform: "Steam".into(),
-            player_name: "Test".into(),
-            player_id: "1".into(),
-            primary_id: "Steam|1|0".into(),
-        };
-        let denied = Stub {
-            calls: AtomicUsize::new(0),
-            status: 0,
-        };
-        let healthy = Stub {
-            calls: AtomicUsize::new(0),
-            status: 200,
-        };
-        let missing = Stub {
-            calls: AtomicUsize::new(0),
-            status: 404,
-        };
-        let retry_after = Mutex::new(None);
-        for _ in 0..2 {
-            let snapshot =
-                fetch_with_fallback(&denied, &healthy, &retry_after, &client, None, &player)
-                    .await
-                    .unwrap();
-            assert_eq!(snapshot.playlists[&11].rating, 1234);
-        }
-        assert_eq!(denied.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(healthy.calls.load(Ordering::SeqCst), 2);
-        *retry_after.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
-        fetch_with_fallback(&denied, &healthy, &retry_after, &client, None, &player)
-            .await
-            .unwrap();
-        assert_eq!(denied.calls.load(Ordering::SeqCst), 2);
-
-        let server_error = Stub {
-            calls: AtomicUsize::new(0),
-            status: 502,
-        };
-        let server_retry_after = Mutex::new(None);
-        for _ in 0..2 {
-            let snapshot = fetch_with_fallback(
-                &server_error,
-                &healthy,
-                &server_retry_after,
-                &client,
-                None,
-                &player,
-            )
-            .await
-            .unwrap();
-            assert_eq!(snapshot.playlists[&11].rating, 1234);
-        }
-        assert_eq!(server_error.calls.load(Ordering::SeqCst), 1);
-        *server_retry_after.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
-        fetch_with_fallback(
-            &server_error,
-            &healthy,
-            &server_retry_after,
-            &client,
-            None,
-            &player,
-        )
-        .await
-        .unwrap();
-        assert_eq!(server_error.calls.load(Ordering::SeqCst), 2);
-
-        // A missing player can still be found by the other provider; do not
-        // disable the primary globally for a player-specific failure.
-        let missing_retry_after = Mutex::new(None);
-        for _ in 0..2 {
-            fetch_with_fallback(
-                &missing,
-                &healthy,
-                &missing_retry_after,
-                &client,
-                None,
-                &player,
-            )
-            .await
-            .unwrap();
-        }
-        assert_eq!(missing.calls.load(Ordering::SeqCst), 2);
-        assert!(missing_retry_after.lock().unwrap().is_none());
-
-        for status in [403, 429] {
-            let blocked = Stub {
-                calls: AtomicUsize::new(0),
-                status,
-            };
-            let blocked_retry_after = Mutex::new(None);
-            for _ in 0..2 {
-                fetch_with_fallback(
-                    &blocked,
-                    &healthy,
-                    &blocked_retry_after,
-                    &client,
-                    None,
-                    &player,
-                )
-                .await
-                .unwrap();
-            }
-            assert_eq!(blocked.calls.load(Ordering::SeqCst), 1);
-        }
-
-        let empty = Stub {
-            calls: AtomicUsize::new(0),
-            status: 204,
-        };
-        let empty_retry_after = Mutex::new(None);
-        fetch_with_fallback(&empty, &healthy, &empty_retry_after, &client, None, &player)
-            .await
-            .unwrap();
-        assert!(empty_retry_after.lock().unwrap().is_none());
-
-        let peak_only = Stub {
-            calls: AtomicUsize::new(0),
-            status: 206,
-        };
-        let fallback_calls = healthy.calls.load(Ordering::SeqCst);
-        let snapshot = fetch_with_fallback(
-            &peak_only,
-            &healthy,
-            &Mutex::new(None),
-            &client,
-            None,
-            &player,
-        )
-        .await
-        .unwrap();
-        assert_eq!(snapshot.peak_rating.unwrap().rating, 1642);
-        assert_eq!(healthy.calls.load(Ordering::SeqCst), fallback_calls);
-
-        // A working primary must not contact the fallback.
-        let missing_calls = missing.calls.load(Ordering::SeqCst);
-        fetch_with_fallback(
-            &healthy,
-            &missing,
-            &Mutex::new(None),
-            &client,
-            None,
-            &player,
-        )
-        .await
-        .unwrap();
-        assert_eq!(missing.calls.load(Ordering::SeqCst), missing_calls);
-        // Propagate a denied fallback so the caller retains its existing backoff behavior.
-        let blocked = Stub {
-            calls: AtomicUsize::new(0),
-            status: 403,
-        };
-        assert!(matches!(
-            fetch_with_fallback(&denied, &blocked, &retry_after, &client, None, &player).await,
-            Err(MmrError::HttpStatus(403))
-        ));
-    }
-
     #[test]
     fn mmr_api_v2_uses_primary_id_without_rewriting_it() {
-        let player = TrackerPlayer {
+        let player = MmrPlayer {
             platform: "Steam".to_string(),
             player_name: "Display Name".to_string(),
             player_id: "76561198000000000".to_string(),
@@ -2054,7 +1429,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "hits the live default MMR provider"]
     async fn test_default_mmr_provider_live() {
-        let player = TrackerPlayer {
+        let player = MmrPlayer {
             platform: "Steam".to_string(),
             player_name: "documented example".to_string(),
             player_id: "76561198144145654".to_string(),
@@ -2114,7 +1489,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "hits the live Tracker provider; requires network access"]
     async fn test_tracker_provider_live() {
-        let player = TrackerPlayer {
+        let player = MmrPlayer {
             platform: "Steam".into(),
             player_name: "documented example".into(),
             player_id: "76561198144145654".into(),
@@ -2262,138 +1637,6 @@ mod tests {
         assert_eq!(cache_key, "steam|76561198000000000|0");
         assert_eq!(player.player_id, "76561198000000000");
         assert_eq!(player.player_name, "Opponent");
-    }
-
-    #[test]
-    fn expired_published_mmr_is_selected_after_cache_cleanup() {
-        let mut players = PlayerMap::new();
-        insert_player(
-            &mut players,
-            PlayerInfo {
-                name: "Local".into(),
-                primary_id: "Epic|local|0".into(),
-                platform: "Epic".into(),
-                is_local: true,
-                ..Default::default()
-            },
-        );
-        let opponent = PlayerInfo {
-            name: "Opponent".into(),
-            primary_id: "Epic|opponent|0".into(),
-            platform: "Epic".into(),
-            mmr: Some(TrackerSnapshot::default()),
-            ..Default::default()
-        };
-        let (cache_key, _) = tracker_player_from_info(&opponent).unwrap();
-        insert_player(&mut players, opponent);
-        let mut cache = HashMap::from([(
-            cache_key.clone(),
-            MmrCacheEntry {
-                snapshot: TrackerSnapshot::default(),
-                fetched_at: Instant::now() - MMR_CACHE_TTL - Duration::from_secs(1),
-            },
-        )]);
-        // Match the worker's eviction before selection, with a published snapshot
-        // still present (including the empty snapshot used for a cached 404).
-        cache.retain(|_, entry| entry.fetched_at.elapsed() < MMR_CACHE_TTL);
-
-        let failures = HashMap::new();
-        let next = lobby_lookups(&players, &cache, &failures).pending.pop();
-        assert_eq!(next.unwrap().1, cache_key);
-        cache.insert(
-            cache_key,
-            MmrCacheEntry {
-                snapshot: TrackerSnapshot::default(),
-                fetched_at: Instant::now(),
-            },
-        );
-        let next = lobby_lookups(&players, &cache, &failures).pending.pop();
-        assert!(next.is_none());
-    }
-
-    #[test]
-    fn batch_keeps_only_valid_requested_rows() {
-        let row = serde_json::json!({"playlists":[{"id":11,"mmr":1200,"tier":16,"division":3}]});
-        let data = serde_json::json!({"players":{"extra":row,"bad":{},"good":row}});
-        let rows = parse_batch(
-            &data.to_string(),
-            &["bad".into(), "good".into(), "absent".into()],
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows["good"].playlists[&11].tier_name, "Champion I Div IV");
-        assert_eq!(rank_label(22, Some(0)), "Supersonic Legend");
-        assert_eq!(rank_label(0, Some(2)), "Unranked");
-        assert_eq!(rank_label(16, Some(4)), "Champion I");
-        assert_eq!(rank_label(16, None), "Champion I");
-    }
-
-    #[test]
-    fn test_select_next_player_cooldown() {
-        let mut players = PlayerMap::new();
-        insert_player(
-            &mut players,
-            PlayerInfo {
-                name: "Player1".to_string(),
-                primary_id: "Epic|player1|0".to_string(),
-                platform: "Epic".to_string(),
-                ..Default::default()
-            },
-        );
-        insert_player(
-            &mut players,
-            PlayerInfo {
-                name: "Player2".to_string(),
-                primary_id: "Epic|player2|0".to_string(),
-                platform: "Epic".to_string(),
-                ..Default::default()
-            },
-        );
-
-        let mmr_cache = HashMap::new();
-        let mut failed_fetches = HashMap::new();
-        let mut targets = lobby_lookups(&players, &mmr_cache, &failed_fetches).pending;
-        assert_eq!(targets.len(), 2);
-        let (selected_key, selected_cache_key, _) = targets.pop().unwrap();
-        failed_fetches.insert(selected_cache_key, Instant::now() + Duration::from_secs(60));
-        let mut targets = lobby_lookups(&players, &mmr_cache, &failed_fetches).pending;
-        assert_eq!(targets.len(), 1);
-        let (second_key, _, second_player) = targets.pop().unwrap();
-        assert_ne!(selected_key, second_key);
-        assert!(second_player.player_name == "Player1" || second_player.player_name == "Player2");
-    }
-
-    #[test]
-    fn player_mmr_result_is_discarded_after_same_name_identity_changes() {
-        let state = AppState::new();
-        let mut initial = PlayerMap::new();
-        let old_key = insert_player(
-            &mut initial,
-            PlayerInfo {
-                name: "SameName".to_string(),
-                primary_id: "Epic|old-account|0".to_string(),
-                platform: "Epic".to_string(),
-                ..Default::default()
-            },
-        );
-        state.game.players.store(Arc::new(initial));
-
-        let mut replacement = PlayerMap::new();
-        let replacement_key = insert_player(
-            &mut replacement,
-            PlayerInfo {
-                name: "SameName".to_string(),
-                primary_id: "Epic|new-account|0".to_string(),
-                platform: "Epic".to_string(),
-                ..Default::default()
-            },
-        );
-        state.game.players.store(Arc::new(replacement));
-
-        apply_player_mmr(&state, &old_key, TrackerSnapshot::default(), false);
-
-        let players = state.game.players.load();
-        assert!(players[&replacement_key].mmr.is_none());
     }
 
     #[test]

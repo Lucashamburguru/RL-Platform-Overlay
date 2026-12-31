@@ -1,7 +1,9 @@
+mod config_writer;
 use crate::session::{SessionOverlayDisplay, SessionState};
 use crate::setup::StatsApiSetupResult;
 use crate::stats_api::StatsApiTransport;
 use arc_swap::ArcSwap;
+use config_writer::ConfigWriter;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 #[cfg(not(test))]
@@ -44,9 +46,27 @@ pub enum DashboardPlayerLayout {
     Cards,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Config {
+// Keep field-level merging exhaustive as settings are added. Only fields
+// changed by the editor override concurrent updates to the latest snapshot.
+macro_rules! config_fields {
+    ($($(#[$attr:meta])* pub $field:ident: $ty:ty,)*) => {
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct Config {
+            $($(#[$attr])* pub $field: $ty,)*
+        }
+
+        impl Config {
+            fn merge_edit(&mut self, original: &Self, draft: Self) {
+                $(if draft.$field != original.$field {
+                    self.$field = draft.$field;
+                })*
+            }
+        }
+    };
+}
+
+config_fields! {
     pub transparency: u8,
     pub ui_scale: f32,
     pub show_bots: bool,
@@ -81,6 +101,7 @@ pub struct Config {
     pub show_mmr_crown: bool,
     pub history_enabled: bool,
     pub lobby_history_indicators_enabled: bool,
+    pub lobby_notes_enabled: bool,
     pub tournament_region: String,
     pub tournament_12_hour_clock: bool,
     pub tournament_reminders: bool,
@@ -175,6 +196,7 @@ impl Default for Config {
             show_mmr_crown: true,
             history_enabled: false,
             lobby_history_indicators_enabled: true,
+            lobby_notes_enabled: false,
             tournament_region: String::new(),
             tournament_12_hour_clock: false,
             tournament_reminders: false,
@@ -516,7 +538,7 @@ mod tests {
                 platform: "Steam".to_string(),
             }));
         state.mmr.local_mmr.store(Arc::new(LocalMmrState {
-            current: Some(crate::mmr::TrackerSnapshot::default()),
+            current: Some(crate::mmr::MmrSnapshot::default()),
             fetching: true,
             last_updated_unix_ms: 123,
             ..Default::default()
@@ -691,6 +713,18 @@ mod tests {
     }
 
     #[test]
+    fn draft_merges_only_edited_fields_into_latest_config() {
+        let state = AppState::new();
+        let mut edit = state.begin_config_edit();
+        edit.config_mut().dashboard_enabled = true;
+        state.update_config(|config| config.hotkey_kb = "F7".into());
+        edit.commit();
+        let config = state.system.config.load();
+        assert_eq!(config.hotkey_kb, "F7");
+        assert!(config.dashboard_enabled);
+    }
+
+    #[test]
     fn concurrent_config_updates_merge_and_persist() {
         let state = AppState::new();
         let barrier = Arc::new(std::sync::Barrier::new(3));
@@ -736,112 +770,6 @@ impl ConfigStatus {
     }
 }
 
-enum ConfigWriterMessage {
-    Persist { revision: u64, config: Box<Config> },
-    Flush(std::sync::mpsc::SyncSender<Result<(), String>>),
-}
-
-struct ConfigWriter {
-    sender: Option<std::sync::mpsc::Sender<ConfigWriterMessage>>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ConfigWriter {
-    fn start(
-        path: PathBuf,
-        status: Arc<ArcSwap<ConfigStatus>>,
-        temp_dir_guard: TestTempDirGuard,
-    ) -> Self {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let _temp_dir_guard = temp_dir_guard;
-            config_writer_loop(receiver, path, status);
-        });
-        Self {
-            sender: Some(sender),
-            worker: Some(worker),
-        }
-    }
-
-    fn persist(&self, revision: u64, config: Config) -> Result<(), String> {
-        self.sender
-            .as_ref()
-            .ok_or_else(|| "Config writer is unavailable.".to_string())?
-            .send(ConfigWriterMessage::Persist {
-                revision,
-                config: Box::new(config),
-            })
-            .map_err(|_| "Config writer is unavailable.".to_string())
-    }
-
-    fn flush(&self) -> Result<(), String> {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
-        self.sender
-            .as_ref()
-            .ok_or_else(|| "Config writer is unavailable.".to_string())?
-            .send(ConfigWriterMessage::Flush(sender))
-            .map_err(|_| "Config writer is unavailable.".to_string())?;
-        receiver
-            .recv()
-            .map_err(|_| "Config writer stopped before flushing.".to_string())?
-    }
-}
-
-impl Drop for ConfigWriter {
-    fn drop(&mut self) {
-        self.sender.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-fn config_writer_loop(
-    receiver: std::sync::mpsc::Receiver<ConfigWriterMessage>,
-    path: PathBuf,
-    status: Arc<ArcSwap<ConfigStatus>>,
-) {
-    let mut last_result = Ok(());
-    while let Ok(first) = receiver.recv() {
-        let mut batch = vec![first];
-        batch.extend(receiver.try_iter());
-        let mut pending: Option<(u64, Box<Config>)> = None;
-
-        for message in batch {
-            match message {
-                ConfigWriterMessage::Persist { revision, config } => {
-                    pending = Some((revision, config));
-                }
-                ConfigWriterMessage::Flush(ack) => {
-                    if let Some((revision, config)) = pending.take() {
-                        last_result = persist_config_revision(&path, &status, revision, &config);
-                    }
-                    let _ = ack.send(last_result.clone());
-                }
-            }
-        }
-
-        if let Some((revision, config)) = pending {
-            last_result = persist_config_revision(&path, &status, revision, &config);
-        }
-    }
-}
-
-fn persist_config_revision(
-    path: &Path,
-    status: &ArcSwap<ConfigStatus>,
-    revision: u64,
-    config: &Config,
-) -> Result<(), String> {
-    let mut next_status = ConfigStatus::new(path.to_path_buf());
-    let result = config
-        .save_to_path(path)
-        .map_err(|error| format!("Revision {revision}: {error}"));
-    next_status.last_error = result.as_ref().err().cloned().unwrap_or_default();
-    status.store(Arc::new(next_status));
-    result
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct VersionCheck {
     pub checked: bool,
@@ -862,7 +790,7 @@ pub struct AutoUpdateStatus {
     pub error: String,
 }
 
-use crate::mmr::TrackerSnapshot;
+use crate::mmr::MmrSnapshot;
 
 #[derive(Clone, Debug, Default)]
 pub struct NetworkDiagnostics {
@@ -929,7 +857,7 @@ pub struct PlayerInfo {
     pub touches: u32,
     pub car_touches: u32,
     pub demos: u32,
-    pub mmr: Option<TrackerSnapshot>,
+    pub mmr: Option<MmrSnapshot>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1081,7 +1009,7 @@ pub(crate) struct SessionRating {
 }
 
 impl LocalMmrState {
-    pub(crate) fn observe_ratings(&mut self, snapshot: &TrackerSnapshot, games: u32) {
+    pub(crate) fn observe_ratings(&mut self, snapshot: &MmrSnapshot, games: u32) {
         if let Some(season) = snapshot.current_season {
             if self
                 .rating_season
@@ -1110,8 +1038,8 @@ impl LocalMmrState {
 pub struct LocalMmrState {
     pub(crate) rating_season: Option<i32>,
     pub(crate) session_ratings: std::collections::BTreeMap<i32, SessionRating>,
-    pub current: Option<TrackerSnapshot>,
-    pub previous: Option<TrackerSnapshot>,
+    pub current: Option<MmrSnapshot>,
+    pub previous: Option<MmrSnapshot>,
     pub fetching: bool,
     pub last_updated_unix_ms: u128,
     pub error: String,
@@ -1174,6 +1102,13 @@ pub struct DiagnosticsState {
     pub api_log_export_status: ArcSwap<ApiLogExportStatus>,
 }
 
+#[derive(Default)]
+pub(crate) struct ReplayPublication {
+    pub account_generation: u64,
+    pub initial_sync_started: bool,
+    pub last_sync_status: Option<String>,
+}
+
 pub struct ReplaysState {
     pub maintenance_gate: Arc<tokio::sync::RwLock<()>>,
     pub clear_status: ArcSwap<MaintenanceStatus>,
@@ -1195,10 +1130,9 @@ pub struct ReplaysState {
     pub upload_running: AtomicBool,
     pub auto_upload_running: AtomicBool,
     pub sync_running: AtomicBool,
-    pub initial_cache_sync_started: AtomicBool,
+    pub(crate) publication: std::sync::Mutex<ReplayPublication>,
     pub ledger_conn: std::sync::Mutex<Option<rusqlite::Connection>>,
     pub uploaded_replays: ArcSwap<Vec<String>>,
-    pub ledger_revision: AtomicU64,
     pub upload_coordinator: std::sync::Mutex<ReplayUploadCoordinator>,
 }
 
@@ -1240,6 +1174,7 @@ pub struct MmrState {
 pub struct HistoryState {
     pub clear_status: ArcSwap<MaintenanceStatus>,
     pub clear_running: AtomicBool,
+    pub lobby_generation: std::sync::Mutex<u64>,
     pub publication_mutex: std::sync::Mutex<()>,
     pub player_summaries: ArcSwap<HashMap<String, crate::history::PlayerHistorySummary>>,
     pub all_players_snapshot: ArcSwap<crate::history::HistoryPlayersSnapshot>,
@@ -1528,10 +1463,9 @@ impl AppState {
                 upload_running: AtomicBool::new(false),
                 auto_upload_running: AtomicBool::new(false),
                 sync_running: AtomicBool::new(false),
-                initial_cache_sync_started: AtomicBool::new(false),
+                publication: Default::default(),
                 ledger_conn: std::sync::Mutex::new(replay_ledger_conn),
                 uploaded_replays: ArcSwap::from_pointee(uploaded_replays),
-                ledger_revision: AtomicU64::new(0),
                 upload_coordinator: std::sync::Mutex::new(ReplayUploadCoordinator::default()),
                 maintenance_gate: Arc::new(tokio::sync::RwLock::new(())),
                 clear_status: ArcSwap::from_pointee(MaintenanceStatus::Idle),
@@ -1562,6 +1496,7 @@ impl AppState {
             history: HistoryState {
                 clear_status: ArcSwap::from_pointee(MaintenanceStatus::Idle),
                 clear_running: AtomicBool::new(false),
+                lobby_generation: std::sync::Mutex::new(0),
                 publication_mutex: std::sync::Mutex::new(()),
                 player_summaries: ArcSwap::from_pointee(HashMap::new()),
                 all_players_snapshot: ArcSwap::from_pointee(
@@ -1641,15 +1576,10 @@ impl AppState {
     }
 
     pub(crate) fn begin_config_edit(&self) -> ConfigEditSession<'_> {
-        let guard = self
-            .config_update_mutex
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let original = self.system.config.load_full();
         let config = (*original).clone();
         ConfigEditSession {
             state: self,
-            _guard: guard,
             original,
             config,
         }
@@ -1664,7 +1594,41 @@ impl AppState {
             config.debug_logging_enabled,
             std::sync::atomic::Ordering::SeqCst,
         );
-        self.system.config.store(Arc::new(config.clone()));
+        let previous = self.system.config.load_full();
+        let next = Arc::new(config.clone());
+        if previous.ballchasing_api_key.trim() != next.ballchasing_api_key.trim() {
+            // Serialize account changes with sync claims and snapshot publication.
+            let mut publication = self
+                .replays
+                .publication
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            publication.account_generation += 1;
+            publication.initial_sync_started = false;
+            if let Some(previous_status) = publication.last_sync_status.take()
+                && let Ok(mut status) = self.replays.ballchasing_status.lock()
+                && *status == previous_status
+            {
+                status.clear();
+            }
+            self.replays.cloud_metadata_cache.store(Arc::default());
+            self.replays
+                .ballchasing_cloud_count
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.replays
+                .merged_metadata_cache
+                .store(self.replays.metadata_cache.load_full());
+            self.system.config.store(next);
+        } else {
+            self.system.config.store(next);
+        }
+        if previous.history_enabled != config.history_enabled
+            || previous.encounter_notices_enabled != config.encounter_notices_enabled
+            || previous.lobby_notes_enabled != config.lobby_notes_enabled
+            || previous.lobby_history_indicators_enabled != config.lobby_history_indicators_enabled
+        {
+            crate::history::invalidate_lobby_history(self);
+        }
         let revision = self
             .config_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -1731,7 +1695,6 @@ impl AppState {
 
 pub(crate) struct ConfigEditSession<'a> {
     state: &'a AppState,
-    _guard: std::sync::MutexGuard<'a, ()>,
     original: Arc<Config>,
     config: Config,
 }
@@ -1746,6 +1709,7 @@ impl ConfigEditSession<'_> {
     }
 
     pub fn commit(self) {
-        self.state.publish_config(self.config);
+        self.state
+            .update_config(|latest| latest.merge_edit(&self.original, self.config));
     }
 }

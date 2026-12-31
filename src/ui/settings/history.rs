@@ -40,6 +40,10 @@ pub(crate) fn render_history_settings_tab(
                 "Show encounter counts in lobby",
             )
             .changed();
+        *changed |= ui
+            .checkbox(&mut config.lobby_notes_enabled, "Show player notes in lobby")
+            .on_hover_text("Show one line below each player. Anyone watching your overlay can read it.")
+            .changed();
         *changed |= ui.checkbox(&mut config.encounter_notices_enabled, "Show familiar-player notices at match start").changed();
         if config.encounter_notices_enabled {
             *changed |= ui.add(egui::Slider::new(&mut config.encounter_notice_min_games, 1..=100).text("Minimum past matches")).changed();

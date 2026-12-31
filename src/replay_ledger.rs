@@ -150,6 +150,14 @@ pub fn record_remote_batch(
     conn: &mut Connection,
     filenames: &[String],
 ) -> Result<usize, ReplayLedgerError> {
+    record_remote_batch_if(conn, filenames, || true)
+}
+
+pub(crate) fn record_remote_batch_if(
+    conn: &mut Connection,
+    filenames: &[String],
+    current: impl FnOnce() -> bool,
+) -> Result<usize, ReplayLedgerError> {
     let tx = conn.transaction()?;
     let mut added = 0;
     for filename in filenames {
@@ -185,6 +193,13 @@ pub fn record_remote_batch(
         if !existed {
             added += 1;
         }
+    }
+    // Recheck after waiting for SQLite and preparing every row. Dropping
+    // the transaction rolls it back if the caller changed accounts.
+    if !current() {
+        return Err(ReplayLedgerError::Io(std::io::Error::other(
+            "Account changed during sync",
+        )));
     }
     tx.commit()?;
     Ok(added)
@@ -311,6 +326,21 @@ fn now_unix_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obsolete_cloud_sync_rolls_back_all_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let mut conn = initialize_database_at(root.path().to_owned()).unwrap();
+        assert!(
+            record_remote_batch_if(
+                &mut conn,
+                &["one.replay".into(), "two.replay".into()],
+                || false
+            )
+            .is_err()
+        );
+        assert_eq!(count(&conn).unwrap(), 0);
+    }
 
     #[test]
     fn cloud_sync_preserves_local_fingerprints_and_does_not_verify_remote_only_files() {
