@@ -6,6 +6,10 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+---
+
+## [0.1.71] - 2026-12-30
+
 Versions 0.1.69 and 0.1.70 were not published. This release includes the changes from both versions.
 
 ### Added
