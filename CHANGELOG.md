@@ -6,6 +6,10 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+---
+
+## [0.1.70] - 2026-12-30
+
 The Windows build for version 0.1.69 failed. This release includes the changes from that version.
 
 ### Added
