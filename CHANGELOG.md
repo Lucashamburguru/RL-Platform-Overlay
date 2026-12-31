@@ -6,6 +6,18 @@ This file describes changes to the app in each release.
 
 ## [Unreleased]
 
+Versions 0.1.69 and 0.1.70 were not published. This release includes the changes from both versions.
+
+### Added
+
+- To show player notes on the lobby HUD, open **History**. Expand **History settings & maintenance**. Select **Record completed matches** and **Show player notes in lobby**. The app hides notes by default.
+- The lobby HUD shows rank divisions. A gold crown identifies each player with the highest known MMR in the current playlist.
+- The replay viewer can show boost meters and demolition locations.
+
+### Fixed
+
+- On Linux, the app uses updated D-Bus libraries. These updates prevent some invalid messages from stopping communication or using too much memory.
+
 ---
 
 ## [0.1.70] - 2026-12-30

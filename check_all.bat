@@ -1,6 +1,14 @@
 @echo off
 setlocal
 
+echo Running dependency cooldown tests...
+python -IB -m unittest discover -s scripts -p test_check_crate_age.py
+if errorlevel 1 exit /b 1
+
+echo Running seven-day dependency cooldown...
+python -I scripts\check_crate_age.py
+if errorlevel 1 exit /b 1
+
 echo Running formatting...
 cargo fmt --all -- --check
 if errorlevel 1 exit /b 1

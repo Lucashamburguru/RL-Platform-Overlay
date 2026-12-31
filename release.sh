@@ -207,6 +207,9 @@ if $confirm; then
     [[ $answer =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "Release aborted."; exit 0; }
 fi
 
+# Check before changing versions so a blocked release leaves a clean tree.
+python3 -I scripts/check_crate_age.py
+
 temporary_directory=$(mktemp -d)
 trap 'rm -rf -- "$temporary_directory"' EXIT
 

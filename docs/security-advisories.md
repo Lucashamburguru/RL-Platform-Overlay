@@ -3,6 +3,40 @@
 The release and scheduled dependency audits fail on unacknowledged RustSec
 advisories. No vulnerability exceptions are currently configured.
 
+## Seven-day dependency cooldown
+
+Before compiling dependencies, run `python3 -I scripts/check_crate_age.py`
+(`python` on Windows, Python 3.11 or later). The two `check_all` scripts run
+this check locally and in CI. The release helper also checks before changing
+version files. Direct Cargo commands and IDE builds do not run it automatically.
+
+The check covers every crates.io version in the root `Cargo.lock`, including
+transitive and platform-specific packages. A version becomes eligible 168 hours
+after its UTC publication time. The check compares its checksum and version
+with Cargo's local crates.io sparse index. A missing record triggers one
+`cargo fetch --locked` to populate the cache without compiling dependencies.
+Use the default sparse index. Missing or invalid dates, checksum mismatches
+and unsupported remote sources block the build. Local path dependencies such
+as `vendor/rdev` have no registry publication date and require source review.
+
+After a dependency update, check the lockfile before building. If a version is
+too new, wait until the reported UTC time or select an older, audited version
+with `cargo update -p NAME --precise VERSION` and check again. For an urgent
+fix that cannot wait, obtain explicit approval for a reviewed, version-specific
+policy change. There is no automatic exemption. Keep the RustSec audit enabled.
+
+### Temporary v0.1.71 age exception
+
+For [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html),
+[RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740.html) and
+[RUSTSEC-2026-0741](https://rustsec.org/advisories/RUSTSEC-2026-0741.html),
+the cooldown permits only the reviewed checksums for zbus and zbus_macros
+5.19.2, zvariant 5.15.2 and zvariant_utils 4.2.1. The four upstream tags point
+to [the same source revision](https://github.com/z-galaxy/zbus/commit/a07f1a9cc1676d06da997ee43b2c92c143c8d5fc).
+The check accepts these pins during the pre-bump check on 0.1.70 and for
+0.1.71. The last exception expires on 2027-01-05 at 11:10:25 UTC. Remove the
+expired entries during the next dependency review. No RustSec advisory is ignored.
+
 ## Dependency maintenance after v0.1.68
 
 The overlay uses PNG for icons and item previews and JPEG for replay arenas.

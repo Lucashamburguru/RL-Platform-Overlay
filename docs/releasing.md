@@ -6,6 +6,9 @@ toolchain and dependency inputs. Local checks, CI, and release builds all run
 
 ## Prepare the release
 
+Use Python 3.11 or later. Check the [seven-day dependency cooldown](security-advisories.md#seven-day-dependency-cooldown)
+before preparing a release. The release helper checks it again before editing files.
+
 1. Put user-facing changes under `## [Unreleased]` in `CHANGELOG.md`.
 2. Commit all feature, documentation, and changelog changes.
 3. Confirm the working tree is clean.

@@ -343,7 +343,12 @@ Set `LIBCLANG_PATH` to the LLVM bin folder, for example
 
 #### Build Command
 
+Use Python 3.11 or later for the [seven-day dependency check](docs/security-advisories.md#seven-day-dependency-cooldown).
+Run it before building, especially after a change to `Cargo.lock`. On Windows,
+use `python` in place of `python3`. Both `check_all` scripts run it automatically.
+
 ```bash
+python3 -I scripts/check_crate_age.py
 cargo build --locked --release
 ```
 
